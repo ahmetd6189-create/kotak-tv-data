@@ -17,6 +17,32 @@ Trend Diziler" satırlarını bu gerçek ilgiye göre sıralar; eski yapımlar y
   eşleştirme telefonda yapılır.
 - Biçim: `films` / `series` → `{q: Wikidata kimliği, t: adlar, y: yıl, s: 7 günlük ağırlıklı görüntülenme}`.
 
+## Resmî yayın akışı (`rehber` dalı → `rehber-tr.xml.gz`)
+
+Yayıncıların **kendi yayınladığı** yayın akışından derlenen rehber (XMLTV). Kotak TV, bir kanalı bu rehber kapsıyorsa
+yalnız onu kullanır: ekranda yazan program, kanalda oynayanın birebir kendisidir (gece saatleri ve CANLI / BANT bilgisi dahil).
+
+- Kaynaklar: Digiturk (beIN kanalları, ulusal kanallar), D-Smart (Spor Smart, Sinema TV…), TV+ (S Sport, S Sport 2, tabii spor)
+  ve Tivibu (Tivibu Spor, Tivibu Spor 1–4, Eurosport, FB TV, HT Spor, Fight Network…) — yayıncıların herkese açık
+  yayın akışı sayfaları. TV+ ve Tivibu yalnız bugünü verir; geçmiş, önceki derlemeden korunur. Anahtar, hesap, kullanıcı ya da IPTV sağlayıcı verisi yoktur; yalnız program adı, saati ve
+  canlı/bant bilgisi alınır.
+- Görev (`.github/workflows/rehber.yml`) 3 saatte bir çalışır (`build-rehber.cjs`), sonucu `rehber` dalına **tek kayıt**
+  olarak yazar (depo büyümez). `rehber-durum.json`: son derleme zamanı, kaynak başına kanal/program sayısı, hata varsa metni.
+- Bugün + 2 gün derlenir; önceki derlemeden son 2 günün geçmişi korunur. Bir kaynak geçici olarak okunamazsa o kaynağın
+  kanalları önceki verisiyle kalır. Hiçbir kaynak okunamazsa dosya değişmez ve görev hata verir (GitHub e-posta gönderir).
+- Spor Ekranı (sporekrani.com) maç → kanal listesi en düşük öncelikle eklenir: yayıncı akışı olmayan kanallar (tabii Spor 2–7,
+  CBC Sport, İdman TV…) ETKINLIK olarak işaretlenir — uygulama bunları kanalın akışının ÜSTÜNE maç olarak yerleştirir, tek kaynak
+  yapmaz; yayıncı akışındaki dolgu satırlarının ("beIN Sports Max 2", "Tivibu Spor Tanıtım") yerine de gerçek maç konur.
+- Sağlayıcıların farklı yazdığı kanal adları (`beIN SPORTS 2 MAX` = beIN SPORTS MAX 2 gibi) `ALIASES` tablosundadır.
+- Testler uygulama deposunda: `tests/resmi-rehber.test.cjs`, `tests/resmi-rehber-dosya.test.cjs`.
+
+## Dünya spor rehberi (`rehber` dalı → `spor-dunya.xml.gz`)
+
+Sağlayıcıdaki yabancı spor kanalları (UK, IE, DE, FR, ES, GR, AL, HR, SRB, RO, BG, NL) için: `build-spor-dunya.cjs` epgshare01
+ülke dosyalarından YALNIZ spor kanallarını süzer (~350 kanal, ~0,5 MB). Kanal adları ülke önekiyle yazılır ("SRB Eurosport 1"):
+uygulama her ülkenin kanalını kendi ülkesinin akışına bağlar. Türkiye resmî rehberindeki adlar atlanır. Aynı görevde çalışır;
+okunamazsa önceki dosya kalır. Test: `tests/spor-dunya.test.cjs`.
+
 ## Maç defteri biçimi
 
 Dosya biçimi: `first` → `"takim1|takim2": ilk yayın (ms, UTC)`; `since` → defterin kesintisiz izlemeye başladığı an.
