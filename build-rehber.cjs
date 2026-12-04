@@ -7,7 +7,7 @@
 const {gzipSync,gunzipSync}=require('node:zlib');const fs=require('node:fs');const path=require('node:path');const https=require('node:https');
 const OUT=path.join(__dirname,'cikti');
 const TR=3*3600000,DAY=86400000,MIN=60000;
-const DAYS_AHEAD=3;      // bugün + 2 gün
+const DAYS_AHEAD=4;      // bugün + 3 gün (kullanıcı 4.12.2026: "4 günlük çek")
 const KEEP_BACK=2*DAY;   // önceki derlemeden korunan geçmiş (geçmiş yayın / "geri izle" için)
 const UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 
@@ -161,6 +161,165 @@ function parseSporekrani(html,dayStart){
   out.push({name,programmes:list.filter((p,i)=>!(i&&p.start===list[i-1].start&&fold(p.title)===fold(list[i-1].title)))});}
  return out;
 }
+// ---------------------------------------------------------------- KANALLARIN KENDİ SİTELERİ + HÜRRİYET (5.12.2026)
+// Kullanıcı (4.12.2026): "Star'da Olanlar Oldu var ama ana ekranda dizi yazıyor… sadece Digiturk / D-Smart'a bakma, kanalların
+// kendi sitelerine git". Ölçüldü: platform rehberleri (D-Smart, TV+, Hürriyet aynı veri sağlayıcısı) bazı kanallarda programın
+// adı yerine TÜRÜNÜ yazıyor ("Dizi", "Sinema") ya da akşam dizisini hiç vermiyor (Star 19:00 "Star Haber" 00:45'e kadar).
+// Ekranda oynayanın birebir adı kanalın kendi sitesinde: bu kaynaklar EN ÜSTTE; platformlar boşlukları ve genel adları doldurur.
+const TR_MONTHS=['ocak','subat','mart','nisan','mayis','haziran','temmuz','agustos','eylul','ekim','kasim','aralik'];
+/** Etiketleri ve HTML yorumlarını atıp çözülmüş düz metin. */
+const text=s=>decode(String(s||'').replace(/<!--[\s\S]*?-->/g,' ').replace(/<[^>]+>/g,' '));
+/** Takvim günü (TR) → o günün TR 00:00'ı, UTC ms. */
+const dayOf=(y,m,d)=>Date.UTC(y,m-1,d)-TR;
+/** Gün içinde sırayla gelen [saat, dakika] → günün başından dakika; saat geri giderse (gece yarısı) ertesi güne geçer. */
+function dayMinutes(times){let prev=-1,shift=0;return times.map(([h,m])=>{let at=h*60+m;if(at<prev)shift+=1440;prev=at;return at+shift;});}
+const airingOf=s=>{const f=fold(s);return /(^|[^a-z])canli([^a-z]|$)/.test(f)?'live':/(^|[^a-z])(tekrar|tkr|bant)([^a-z]|$)/.test(f)?'replay':null;};
+/**
+ * Yalnız başlangıç saati veren listeler (ATV, Kanal D, Kanal 7, Beyaz TV, Hürriyet): bitiş = bir sonraki programın başı. Sonraki
+ * program 8 saatten uzaktaysa (liste sonu / yayın arası) bitiş başlangıç + 60 dk sayılır; birleştirmede bir sonraki programda kırpılır.
+ */
+function chain(list,lastMin=60){
+ // Aynı saatte iki satır (Hürriyet tv2 her programı iki kez yazıyor): ilki kalır; yoksa ilk kopya 60 dk'lık yedek süre alıp boşluk açıyordu.
+ const seen=new Set();const s=list.filter(p=>p&&p.title&&Number.isFinite(p.start)).sort((a,b)=>a.start-b.start).filter(p=>!seen.has(p.start)&&seen.add(p.start));
+ return s.map((p,i)=>{const next=s[i+1];const end=next&&next.start>p.start&&next.start-p.start<=8*3600000?next.start:p.start+lastMin*MIN;
+  return {start:p.start,end,title:p.title,info:p.info||'',airing:p.airing||null};}).filter(p=>p.end>p.start);
+}
+/**
+ * Star TV (startv.com.tr/api/schedule?date=YYYY-MM-DD): o tarihin HAFTASININ (Pzt–Paz) bütün programları, gerçek UTC saatleriyle.
+ * Aynı hafta farklı tarih sorgularında farklı sürümlerle gelebiliyor (4.12.2026'da görüldü): her TR günü için EN SON düzenlenen
+ * (sys.modified_at) sürüm alınır. tag: "Repeat" = tekrar, "NewEpisode" = yeni bölüm.
+ */
+function parseStar(responses){
+ const best=new Map();
+ for(const list of responses||[]){if(!Array.isArray(list))continue;const byDay=new Map();
+  for(const x of list){const start=Date.parse(x&&x.startTime),end=Date.parse(x&&x.endTime);const title=text(x&&(x.title||(x.content&&x.content.name))||'');if(!title||!(end>start))continue;
+   const day=trDayStart(start);if(!byDay.has(day))byDay.set(day,{stamp:'',items:[]});const g=byDay.get(day);
+   const st=String((x.sys&&(x.sys.modified_at||x.sys.created_at))||'');if(st>g.stamp)g.stamp=st;const tag=fold(x.tag||'');
+   g.items.push({start,end,title,info:text(x.description||'').slice(0,200),airing:/repeat|tekrar/.test(tag)?'replay':/live|canli/.test(tag)?'live':null});}
+  for(const [day,g] of byDay){const have=best.get(day);if(!have||g.stamp>have.stamp||(g.stamp===have.stamp&&g.items.length>have.items.length))best.set(day,g);}}
+ return [...best.values()].flatMap(g=>g.items).sort((a,b)=>a.start-b.start);
+}
+/** ATV (atv.com.tr/streaming/jsondatehtml?dt=G.A.YYYY …): o günün akışı ~06:00'dan ertesi sabaha; öğe = saat + h3 başlık (+ bölüm). */
+function parseAtv(html,dayStart){
+ const rows=[];
+ for(const it of String(html).split(/<div class="item(?:\s[^"]*)?"/).slice(1)){
+  // Akşam kuşağı öğesi "time prime-time" sınıfıyla gelir (5.12.2026: 20:00 satırı bu yüzden atlanıyordu).
+  const t=/class="time(?:\s[^"]*)?"[^>]*>\s*<em>\s*(\d{1,2})\s*<em>\s*:\s*(\d{2})/.exec(it);const title=text((/<h3[^>]*>([\s\S]*?)<\/h3>/.exec(it)||[])[1]);if(!t||!title)continue;
+  const part=text((/class="part"[^>]*>([\s\S]*?)<\/span>/.exec(it)||[])[1]).replace(/^(\d+)\.\s*/,'$1. ');rows.push({h:+t[1],m:+t[2],title,info:part});}
+ const mins=dayMinutes(rows.map(r=>[r.h,r.m]));
+ return rows.map((r,i)=>({start:dayStart+mins[i]*MIN,title:r.title,info:r.info,airing:null}));
+}
+/** Kanal D (kanald.com.tr/yayin-akisi/YYYY-MM-DD): gün listesi data-date'li kapta; öğe data-time + h3.card-title. Üstteki "şimdi" menüsü alınmaz. */
+function parseKanalD(html){
+ const out=[];
+ for(const acc of String(html).split('class="broadcast-stream-accordion"').slice(1)){
+  const d=/^\s*data-date="(\d{4})-(\d\d)-(\d\d)"/.exec(acc);if(!d)continue;const day=dayOf(+d[1],+d[2],+d[3]);const rows=[];
+  // Akşam kuşağı kartı "card accordion-card accordion-primetime" sınıfıyla gelir (5.12.2026: 20:00 dizisi bu yüzden atlanıyordu).
+  for(const m of acc.matchAll(/class="card accordion-card(?:\s[^"]*)?"[^>]*data-time="(\d{1,2}):(\d{2})"[\s\S]*?<h3 class="card-title">([\s\S]*?)<\/h3>/g)){const title=text(m[3]);if(title)rows.push({h:+m[1],m:+m[2],title});}
+  const mins=dayMinutes(rows.map(r=>[r.h,r.m]));rows.forEach((r,i)=>out.push({start:day+mins[i]*MIN,title:r.title,info:'',airing:null}));}
+ return out;
+}
+/** Kanal 7 (kanal7.com/yayin-akisi): 7 günün hepsi tek sayfada; gün sekmesi tarih verir (data-schedule-day → GG.AA.YYYY). */
+function parseKanal7(html){
+ const s=String(html);const dates=new Map();
+ for(const m of s.matchAll(/data-schedule-day="([a-z]+)"[\s\S]*?<span class="time">\s*(\d{2})\.(\d{2})\.(\d{4})\s*<\/span>/g))if(!dates.has(m[1]))dates.set(m[1],dayOf(+m[4],+m[3],+m[2]));
+ const out=[];
+ for(const part of s.split('<div class="schedule-list ').slice(1)){
+  const day=dates.get((/^([a-z]+)/.exec(part)||[])[1]);if(day===undefined)continue;const rows=[];
+  for(const m of part.matchAll(/<div class="time">\s*(\d{1,2})[:.](\d{2})\s*<\/div>\s*<div class="info">\s*<div class="title">([\s\S]*?)<\/div>/g)){const title=text(m[3]);if(title)rows.push({h:+m[1],m:+m[2],title});}
+  const mins=dayMinutes(rows.map(r=>[r.h,r.m]));rows.forEach((r,i)=>out.push({start:day+mins[i]*MIN,title:r.title,info:'',airing:airingOf(r.title)}));}
+ return out;
+}
+/** Beyaz TV (beyaztv.com.tr/yayin-akisi/<gün>/): sayfa tarihi "4 Aralık 2026 Cuma"; satır: saat | görsel | ad | Canlı / Tekrar / Yeni Bölüm. */
+function parseBeyaz(html){
+ const s=String(html);const d=/class="secilen[^"]*">\s*(\d{1,2})\s+([^\s<]+)\s+(\d{4})/.exec(s);if(!d)return [];const mon=TR_MONTHS.indexOf(fold(d[2]));if(mon<0)return [];
+ const day=dayOf(+d[3],mon+1,+d[1]);const rows=[];
+ for(const tr of s.split(/<tr[\s>]/).slice(1)){const td=[...tr.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(m=>m[1]);const t=/^\s*(\d{1,2}):(\d{2})\s*$/.exec(text(td[0]||''));const title=text(td[2]||'');if(!t||!title)continue;
+  rows.push({h:+t[1],m:+t[2],title:calmCaps(title),kind:text(td[3]||'')});}
+ const mins=dayMinutes(rows.map(r=>[r.h,r.m]));
+ return rows.map((r,i)=>({start:day+mins[i]*MIN,title:r.title,info:'',airing:airingOf(r.kind)}));
+}
+/** TAMAMI BÜYÜK HARF ad → Türkçe baş harfler büyük ("KAYIP KAHRAMAN" → "Kayıp Kahraman"); Roma rakamı (II, IV) olduğu gibi kalır. */
+function calmCaps(t){
+ const s=String(t);if(!/\p{L}{3}/u.test(s)||s!==s.toLocaleUpperCase('tr-TR'))return s;
+ return s.split(/(\s+)/).map(w=>/^[IVXLC]+$/.test(w)?w:w.toLocaleLowerCase('tr-TR').replace(/^\p{L}/u,c=>c.toLocaleUpperCase('tr-TR'))).join('');
+}
+/**
+ * TRT 1 (trt1.com.tr/yayin-akisi): sayfadaki __NEXT_DATA__ JSON'unda haftanın günleri → tvChannels[].past / current / upcoming.
+ * Saatler "Z" ile yazılır ama TÜRKİYE saatidir (5.12.2026 doğrulandı: "19:00Z Ana Haber", "20:00Z Taşacak Bu Deniz"; D-Smart ve
+ * Hürriyet aynı programları 19:00 / 20:00 TR veriyor). Site bir gün gerçek UTC'ye geçerse alignOffset 3 saatlik kaymayı yakalar.
+ * ("current" alanına güvenilmez: sayfa önbellekten gelince eski programı gösteriyor.)
+ */
+function parseTrt1(html){
+ const m=/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(String(html));if(!m)return [];let data;try{data=JSON.parse(m[1]);}catch{return [];}
+ const items=new Map();
+ const walk=o=>{if(!o||typeof o!=='object')return;if(Array.isArray(o)){for(const x of o)walk(x);return;}
+  if(Array.isArray(o.tvChannels))for(const c of o.tvChannels){if(!c||aliasKey(c.title)!=='trt1')continue;
+   for(const x of [...(c.past||[]),...(c.current&&c.current.starttime?[c.current]:[]),...(c.upcoming||[])])if(x&&x.starttime){const k=x.id!=null?x.id:x.starttime;if(!items.has(k))items.set(k,x);}}
+  for(const k in o)if(k!=='tvChannels')walk(o[k]);};
+ walk(data);
+ return [...items.values()].map(x=>({start:Date.parse(x.starttime)-TR,end:Date.parse(x.endtime)-TR,title:text(x.title||''),info:'',airing:x.isRepeat?'replay':null}))
+  .filter(p=>p.title&&p.end>p.start).sort((a,b)=>a.start-b.start);
+}
+/**
+ * Hürriyet TV Rehberi (hurriyet.com.tr/tv-rehberi/yayin-akisi/<no>/<sıra>/<kanal>/): bu haftanın (Pzt–Paz) akışı; her öğede gerçek
+ * takvim günü (gece 00:15 ertesi günle yazılır) ve saat. Yalnız başlangıç saati var: bitiş chain() ile. Spor kanalları ALINMAZ
+ * (maç adları kısaltılmış: "Ç.Rizespor"; maç defteri Digiturk / D-Smart / TV+ adlarıyla çalışır).
+ */
+function parseHurriyet(html){
+ const out=[];
+ for(const li of String(html).split(/<li\b/).slice(1)){
+  const d=/data-filter-date="(\d{4})-(\d\d)-(\d\d)"/.exec(li),t=/flow-card_time">\s*(\d{1,2}):(\d{2})\s*</.exec(li);const title=text((/flow-card_title">([\s\S]*?)<\/h3>/.exec(li)||[])[1]);if(!d||!t||!title)continue;
+  out.push({start:dayOf(+d[1],+d[2],+d[3])+((+t[1])*60+(+t[2]))*MIN,title,info:text((/flow-card_desc">([\s\S]*?)<\/div>/.exec(li)||[])[1]).slice(0,200),airing:null});}
+ return out;
+}
+/** Hürriyet kanal sayfaları → bizim kanal adlarımız (ilk kaynağın adıyla: kanal kimliği "res.…" değişmesin). */
+const HURRIYET=[['94/0/kanal-d','KANAL D'],['20/1/cnn-turk','CNN TURK'],['90/2/star-tv','Star'],['92/3/show-tv','Show TV'],['83/4/atv','ATV'],['15/5/trt-1','TRT 1'],
+ ['87/6/now','NOW'],['24/7/tv8','TV8'],['30/8/360','360'],['295/9/bloomberg-ht','BLOOMBERG HT'],['365/10/a-haber','A Haber'],['95/11/kanal-7','Kanal 7'],['105/12/24-tv','24 TV'],
+ ['132/13/tv2','teve2'],['22/14/haberturk','HABERTURK'],['321/15/beyaz-tv','Beyaz TV'],['196/18/snema-tv','Sinema TV'],['126/22/national-geographic','NATIONAL GEO.'],
+ ['1754/25/tlc','TLC'],['21/26/ntv','NTV'],['1900/30/dmax','DMAX'],['146/31/cartoon-network','Cartoon Network'],['285/32/trt-belgesel','TRT Belgesel'],['333/33/disney-junior','Disney Junior']];
+/**
+ * GENEL AD: programın adı değil türü ("Dizi", "Sinema", "Yerli Dizi Tekrarı / Sinema", "Türk Sineması"). Böyle bir satırın adı,
+ * başka kaynakta aynı saatte (±15 dk) başlayan gerçek adla değiştirilir (refineGeneric).
+ */
+const GENERIC_WORD='(?:yerli |yabanci |turk )?(?:dizi|diziler|film|filmler|sinema|sinemasi|sinema kusagi|program|belgesel|haber|kusak|cocuk|magazin|eglence|yarisma|muzik)';
+const GENERIC_RE=new RegExp(`^${GENERIC_WORD}(?: tekrari?| tekrar)?(?: / ${GENERIC_WORD}(?: tekrari?)?)*$`);
+const isGeneric=t=>GENERIC_RE.test(fold(t).replace(/[^a-z0-9/ ]+/g,' ').replace(/\s*\/\s*/g,' / ').replace(/\s+/g,' ').trim());
+/**
+ * Türü ada yapıştıran yazımlar sadeleşir: 'Türk Sineması "Aşka Tövbe"' → "Aşka Tövbe" (bilgi: Türk Sineması),
+ * 'Dizi "Emanet" (Tekrar)' → "Emanet" (BANT). Harf eşleşmesi Türkçe büyük/küçük harften bağımsız, kesim özgün yazımdan yapılır.
+ */
+function tidy(p){
+ const cps=[...String(p.title||'')];const f=cps.map(ch=>fold(ch)[0]||' ').join('');const cut=([a,b])=>cps.slice(a,b).join('').trim();
+ const m=/^(turk sinemasi|yerli film|yabanci film|yerli dizi|yabanci dizi|sinema|film|dizi)\s*[:\-–]?\s*["“”«']\s*(.+?)\s*["“”»']\s*(?:\((tekrar|canli)\))?\s*$/d.exec(f);
+ if(m){const title=cut(m.indices[2]);if(title)return {...p,title,info:p.info||cut(m.indices[1]),airing:p.airing||(m[3]==='tekrar'?'replay':m[3]==='canli'?'live':null)};}
+ // ATV: "Savaşçı Prenses / Yabancı Sinema" → "Savaşçı Prenses" (bilgi: Yabancı Sinema).
+ const s=/^(.+?)\s*\/\s*(yabanci sinema|yerli sinema|turk sinemasi|yabanci film|yerli film|yabanci dizi|yerli dizi|sinema|film|dizi)\s*$/d.exec(f);
+ if(s){const title=cut(s.indices[1]);if(title&&!isGeneric(title))return {...p,title,info:p.info||cut(s.indices[2])};}
+ return p;
+}
+/**
+ * SAAT SAĞLAMASI (kanal siteleri): sitenin saatleri platformlardaki aynı programlara göre tam 3 saat kaymışsa (site saat dilimini
+ * değiştirdi / yanlış yazdı: TRT 1 "Z" yazıp TR saati veriyor) kayma düzeltilir. Ölçü: aynı adlı programın ±10 dk içinde başladığı
+ * satır sayısı. Kayma yalnız açıkça daha iyi eşleşiyorsa (en az 3 ve kaymasızın 2 katı) uygulanır.
+ */
+const titleKey=t=>aliasKey(t).slice(0,24);
+function alignOffset(programmes,candidates){
+ const cand=(candidates||[]).filter(x=>x&&x.title&&!isGeneric(x.title));if(!cand.length)return {programmes,shift:0};
+ const score=off=>{let n=0;for(const p of programmes){if(isGeneric(p.title))continue;const k=titleKey(p.title);if(k.length<3)continue;
+  if(cand.some(x=>Math.abs(x.start-(p.start+off))<=10*MIN&&titleKey(x.title)===k))n++;}return n;};
+ const base=score(0);let best=0,bestScore=base;for(const off of [-TR,TR]){const s=score(off);if(s>bestScore){best=off;bestScore=s;}}
+ if(!best||bestScore<3||bestScore<2*base)return {programmes,shift:0};
+ return {programmes:programmes.map(p=>({...p,start:p.start+best,end:p.end+best})),shift:best};
+}
+/** Asıl kaynağın genel adlı satırları, diğer kaynaklarda aynı saatte (±15 dk) başlayan GERÇEK adla değişir. Saatler asıl kaynağınkidir. */
+function refineGeneric(programmes,candidates){
+ const good=(candidates||[]).filter(x=>x&&x.title&&!isGeneric(x.title));let refined=0;
+ const out=programmes.map(p=>{if(!isGeneric(p.title))return p;let best=null;
+  for(const x of good){const d=Math.abs(x.start-p.start);if(d<=15*MIN&&(!best||d<Math.abs(best.start-p.start)))best=x;}
+  if(!best)return p;refined++;return {...p,title:best.title,info:p.info&&!isGeneric(p.info)?p.info:(best.info||''),airing:p.airing||best.airing||null};});
+ return {programmes:out,refined};
+}
 /** Program, kanalın kendi adı ya da tanıtım yazısı mı (yayıncının "bu saatte belirli bir şey yok" dolgusu)? */
 const isFiller=(p,names)=>{const k=aliasKey(p.title);return names.some(n=>aliasKey(n)===k)||/tanitim|kusak|jenerik/.test(fold(p.title));};
 /**
@@ -204,6 +363,9 @@ const ALIASES={
  // TV+ ve Digiturk yalnız "STAR TV" yazar: D-Smart okunamadığında da (GitHub'da 403) "Star" adı bu kanala bağlı kalsın, eski
  // "res.star" kopyası ikinci bir Star kanalı olarak diriltilmesin.
  'Star':['STAR TV','Star TV'],'STAR TV':['Star'],
+ // teve2'nin yeni adı tv2 (5.12.2026 doğrulandı: TV+ "TV2" ile D-Smart "teve2" aynı programları aynı saatte veriyor; teve2.com.tr
+ // tv2.com.tr'ye yönleniyor). İki ayrı satır kalınca boşluklar birbirinden doldurulamıyordu.
+ 'teve2':['TV2','Teve 2','TV 2'],'TV2':['teve2','Teve 2'],
 };
 /**
  * BOŞLUK DOLDURMA (4.12.2026): bir kanal asıl kaynağında (ilk gelen) var ama bazı saatleri boşsa, o boşlukta BAŞLAYAN program
@@ -212,7 +374,7 @@ const ALIASES={
  * dokunulmaz; 10 dk'dan kısa yuvarlama boşlukları doldurulmaz; boşluk öncesindeki programın devamı (aynı ad) eklenmez. Fazla uzun
  * gelen satır, birleştirmenin sonunda bir sonraki programın başında kırpılır. Spor Ekranı (yalnız etkinlik saati) dolgu yapmaz.
  */
-const FILL_SOURCES=new Set(['digiturk','dsmart','tvplus','tivibu']);
+const FILL_SOURCES=new Set(['kanal','digiturk','dsmart','hurriyet','tvplus','tivibu']);
 const GAP_MIN=10*MIN;
 function fillGaps(programmes,candidates){
  const base=programmes.filter(p=>p.end>p.start).sort((a,b)=>a.start-b.start);let added=0;
@@ -226,10 +388,15 @@ function fillGaps(programmes,candidates){
  }
  return {programmes:base,added};
 }
-/** Kaynak önceliğiyle birleştirir: aynı kanal (aynı anahtar) ilk gelen kaynaktan alınır; adlar ve takma adlar birikir. */
+/**
+ * Kaynak önceliğiyle birleştirir: aynı kanal (aynı anahtar) ilk gelen kaynaktan alınır; adlar ve takma adlar birikir.
+ * Öncelik (main'deki sıra): kanalın kendi sitesi > Digiturk > D-Smart > Hürriyet > TV+ > Tivibu. Asıl kaynaktaki GENEL adlar
+ * ("Dizi") diğer kaynaklardaki aynı saatli gerçek adla değişir; boşluklar diğer kaynaklardan dolar; aynı program tek satır kalır.
+ */
 function mergeSources(sources){
  const byKey=new Map();
- for(const {source,channels} of sources)for(const ch of channels){
+ for(const {source,channels:list} of sources)for(const raw of list){
+  const ch={...raw,programmes:(raw.programmes||[]).map(tidy)};
   const names=[ch.name,...(ALIASES[ch.name]||[])];const keys=[...new Set(names.map(aliasKey).filter(k=>k.length>=2))];if(!keys.length)continue;
   const hit=keys.map(k=>byKey.get(k)).find(Boolean);
   if(hit){if(hit.source===source){for(const p of ch.programmes)hit.programmes.push(p);}
@@ -239,7 +406,10 @@ function mergeSources(sources){
  }
  const out=[...new Set(byKey.values())];
  for(const c of out){const seen=new Set();c.programmes=c.programmes.filter(p=>p.end>p.start).sort((a,b)=>a.start-b.start).filter(p=>{const k=p.start+'|'+fold(p.title);if(seen.has(k))return false;seen.add(k);return true;});
-  const f=fillGaps(c.programmes,c.fill);c.programmes=f.programmes;c.filled=f.added;delete c.fill;
+  if(c.source==='kanal'){const a=alignOffset(c.programmes,c.fill);c.programmes=a.programmes;if(a.shift)c.shifted=a.shift/3600000;}
+  const f=fillGaps(c.programmes,c.fill);c.programmes=f.programmes;c.filled=f.added;
+  // Genel adlar boşluk doldurmadan SONRA düzeltilir: boşluğa başka platformdan gelen "Dizi" satırı da gerçek adını alır.
+  const r=refineGeneric(c.programmes,c.fill);c.programmes=r.programmes;c.refined=r.refined;delete c.fill;
   // Bir sonraki program başlamadan bitmeyen satır kırpılır (üst üste binme olmasın).
   for(let i=0;i<c.programmes.length-1;i++)if(c.programmes[i].end>c.programmes[i+1].start)c.programmes[i]={...c.programmes[i],end:c.programmes[i+1].start};
   c.programmes=c.programmes.filter(p=>p.end>p.start);}
@@ -283,7 +453,8 @@ function withPrevious(merged,prevXml,now,from,until){
   merged.push({id,source:'onceki',names:names.get(id),programmes:list});revived++;}
  merged.sort((a,b)=>a.id<b.id?-1:1);return {kept,revived};
 }
-module.exports={fold,aliasKey,decode,trDayStart,xmltvTime,digiturkProgramme,parseDigiturk,parseDsmart,parseTvplus,tvplusSlugs,parseTivibu,parseSporekrani,overlayEvents,markEventOnly,mergeSources,fillGaps,toXmltv,previousProgrammes,previousChannels,withPrevious,ALIASES};
+module.exports={fold,aliasKey,decode,trDayStart,xmltvTime,digiturkProgramme,parseDigiturk,parseDsmart,parseTvplus,tvplusSlugs,parseTivibu,parseSporekrani,overlayEvents,markEventOnly,mergeSources,fillGaps,toXmltv,previousProgrammes,previousChannels,withPrevious,ALIASES,
+ chain,parseStar,parseAtv,parseKanalD,parseKanal7,parseBeyaz,parseTrt1,parseHurriyet,HURRIYET,isGeneric,tidy,refineGeneric,alignOffset,calmCaps,DAYS_AHEAD};
 
 // ---------------------------------------------------------------- çalıştırma
 function get(url,headers={},depth=0){return new Promise((res,rej)=>{const req=https.get(url,{headers:{'User-Agent':UA,'Accept-Language':'tr-TR,tr;q=0.9',...headers},timeout:60000},r=>{
@@ -295,6 +466,21 @@ const mdY=ms=>{const d=new Date(ms+TR);const p=n=>String(n).padStart(2,'0');retu
 const ymd=ms=>new Date(ms+TR).toISOString().slice(0,10);
 async function main(){
  const now=Date.now();const status={v:1,built:now,sources:[]};const sources=[];
+ const window0=trDayStart(now)-KEEP_BACK,window1=trDayStart(now)+DAYS_AHEAD*DAY;const inWindow=list=>list.filter(p=>p.start>=window0&&p.start<window1);
+ const days=[...Array(DAYS_AHEAD)].map((_,i)=>trDayStart(now,i));const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ // 0) KANALLARIN KENDİ SİTELERİ: en yüksek öncelik. Her site ayrı denenir; biri okunamazsa diğerleri ve platformlar devam eder.
+ {const channels=[];const sites={};const errors=[];
+  const site=async(name,label,load)=>{try{const list=inWindow(await load());if(!list.length)throw new Error('program bulunamadı (sayfa yapısı değişmiş olabilir)');channels.push({name,programmes:list});sites[label]=list.length;}
+   catch(e){sites[label]=0;errors.push(label+': '+String(e.message||e).slice(0,80));console.log('Kanal sitesi',label,'HATA',e.message);}};
+  await site('Star','star',async()=>{const r=[];for(const d of days){try{r.push(JSON.parse(await retry(()=>get('https://www.startv.com.tr/api/schedule?date='+ymd(d)))));}catch(e){console.log('Star',ymd(d),'HATA',e.message);}await sleep(300);}return parseStar(r);});
+  await site('ATV','atv',async()=>{const all=[];for(const d of days){const t=new Date(d+TR);const dt=`${t.getUTCDate()}.${t.getUTCMonth()+1}.${t.getUTCFullYear()} 12:00:00`;
+   try{const j=JSON.parse(await retry(()=>get('https://www.atv.com.tr/streaming/jsondatehtml?dt='+encodeURIComponent(dt)+'&isajax=true',{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'})));all.push(...parseAtv(j.html||'',d));}catch(e){console.log('ATV',ymd(d),'HATA',e.message);}await sleep(300);}return chain(all);});
+  await site('KANAL D','kanald',async()=>{const all=[];for(const d of days){try{all.push(...parseKanalD(await retry(()=>get('https://www.kanald.com.tr/yayin-akisi/'+ymd(d)))));}catch(e){console.log('Kanal D',ymd(d),'HATA',e.message);}await sleep(300);}return chain(all);});
+  await site('Kanal 7','kanal7',async()=>chain(parseKanal7(await retry(()=>get('https://www.kanal7.com/yayin-akisi')))));
+  await site('Beyaz TV','beyaztv',async()=>{const all=[];for(const g of ['pazartesi','sali','carsamba','persembe','cuma','cumartesi','pazar']){try{all.push(...parseBeyaz(await retry(()=>get('https://beyaztv.com.tr/yayin-akisi/'+g+'/'))));}catch(e){console.log('Beyaz TV',g,'HATA',e.message);}await sleep(300);}return chain(all);});
+  await site('TRT 1','trt1',async()=>parseTrt1(await retry(()=>get('https://www.trt1.com.tr/yayin-akisi'))));
+  sources.push({source:'kanal',channels});
+  status.sources.push({name:'kanal',days:channels.length?DAYS_AHEAD:0,channels:channels.length,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),sites,...(errors.length?{error:errors.join(' | ').slice(0,300)}:{})});}
  // 1) Digiturk (beIN kanalları, ulusal kanallar, haber, çocuk, belgesel)
  {const channels=[];let err='';let days=0;
   for(let i=0;i<DAYS_AHEAD;i++){const day=trDayStart(now,i);
@@ -309,6 +495,14 @@ async function main(){
     const parsed=parseDsmart(JSON.parse(text),day);if(!parsed.length)throw new Error('veri okundu ama kanal bulunamadı');channels.push(...parsed);days++;}
    catch(e){err=String(e.message||e).slice(0,120);console.log('D-Smart',ymd(day),'HATA',err);}}
   sources.push({source:'dsmart',channels});status.sources.push({name:'dsmart',days,channels:new Set(channels.map(c=>c.name)).size,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
+ // 2b) Hürriyet TV Rehberi: ulusal / haber / belgesel / çocuk kanallarının bu haftası (spor kanalları alınmaz, parseHurriyet'e bak).
+ //     Platformların genel adlarını ("Dizi") düzeltir ve boşlukları doldurur.
+ {const channels=[];let err='';
+  for(const [p,name] of HURRIYET){
+   try{const list=inWindow(chain(parseHurriyet(await retry(()=>get(`https://www.hurriyet.com.tr/tv-rehberi/yayin-akisi/${p}/`)))));if(list.length)channels.push({name,programmes:list});else console.log('Hürriyet',p,'program yok');}
+   catch(e){err=String(e.message||e).slice(0,120);console.log('Hürriyet',p,'HATA',err);}
+   await sleep(300);}
+  sources.push({source:'hurriyet',channels});status.sources.push({name:'hurriyet',days:channels.length?1:0,channels:channels.length,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
  // 3) TV+ (Turkcell): listedeki BÜTÜN kanallar (ulusal, haber, spor, çocuk, belgesel) — kanal sayfaları. Yalnız bugünün akışını
  //    verir; geçmiş önceki derlemeden korunur. GitHub'dan okunabilen tek tam-gün ulusal kaynak (Digiturk / D-Smart 403 veriyor).
  {const channels=[];let err='';let ok=0;
@@ -334,7 +528,8 @@ async function main(){
    await new Promise(r=>setTimeout(r,600));}
   sources.push({source:'sporekrani',channels:events});status.sources.push({name:'sporekrani',days,channels:events.length,programmes:events.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
  if(!status.sources.some(s=>s.days>0)){console.log('Hiçbir kaynak okunamadı; önceki dosya korunuyor.');process.exitCode=2;return;}
- const merged=mergeSources(sources);status.gapFilled=merged.reduce((n,c)=>n+(c.filled||0),0);
+ const merged=mergeSources(sources);status.gapFilled=merged.reduce((n,c)=>n+(c.filled||0),0);status.genericRefined=merged.reduce((n,c)=>n+(c.refined||0),0);
+ const shifted=merged.filter(c=>c.shifted).map(c=>`${c.names[0]} ${c.shifted>0?'+':''}${c.shifted} sa`);if(shifted.length){status.timeShifted=shifted;console.log('saat sağlaması (kanal sitesi kaydırıldı):',shifted.join(', '));}
  status.overlaid=overlayEvents(merged,events);
  markEventOnly(merged);
  // Önceki derlemeyle tamamla: son 2 günün geçmişi korunur; bu çalışmada okunamayan kaynağın kanalları eski verisiyle kalır.
@@ -343,7 +538,7 @@ async function main(){
  catch(e){console.log('Önceki dosya okunamadı (geçmiş korunmadı):',e.message);}
  const text=toXmltv(merged,now);fs.mkdirSync(OUT,{recursive:true});
  fs.writeFileSync(path.join(OUT,'rehber-tr.xml.gz'),gzipSync(Buffer.from(text,'utf8'),{level:9}));
- status.channels=merged.length;status.programmes=merged.reduce((n,c)=>n+c.programmes.length,0);status.keptFromPrevious=kept;status.revivedChannels=revived;status.bySource=Object.fromEntries(['digiturk','dsmart','tvplus','tivibu','sporekrani','onceki'].map(s=>[s,merged.filter(c=>c.source===s).length]));
+ status.channels=merged.length;status.programmes=merged.reduce((n,c)=>n+c.programmes.length,0);status.keptFromPrevious=kept;status.revivedChannels=revived;status.bySource=Object.fromEntries(['kanal','digiturk','dsmart','hurriyet','tvplus','tivibu','sporekrani','onceki'].map(s=>[s,merged.filter(c=>c.source===s).length]));
  fs.writeFileSync(path.join(OUT,'rehber-durum.json'),JSON.stringify(status)+'\n');
  console.log('boşluk doldurma:',status.gapFilled,'program başka kaynaktan eklendi');
  console.log('rehber:',merged.length,'kanal,',status.programmes,'program,',(text.length/1e6).toFixed(2),'MB →',(fs.statSync(path.join(OUT,'rehber-tr.xml.gz')).size/1024).toFixed(0),'KB · önceki derlemeden korunan:',kept);
