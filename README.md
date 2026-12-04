@@ -22,7 +22,7 @@ Trend Diziler" satırlarını bu gerçek ilgiye göre sıralar; eski yapımlar y
 Yayıncıların **kendi yayınladığı** yayın akışından derlenen rehber (XMLTV). Kotak TV, bir kanalı bu rehber kapsıyorsa
 yalnız onu kullanır: ekranda yazan program, kanalda oynayanın birebir kendisidir (gece saatleri ve CANLI / BANT bilgisi dahil).
 
-- Kaynaklar: Digiturk (beIN kanalları, ulusal kanallar), D-Smart (Spor Smart, Sinema TV…), TV+ (S Sport, S Sport 2, tabii spor)
+- Kaynaklar: Digiturk (beIN kanalları, ulusal kanallar), D-Smart (Spor Smart, Sinema TV…), TV+ (listedeki bütün kanallar: ulusal, haber, spor, çocuk, belgesel; 4.12.2026'dan beri — Digiturk ve D-Smart GitHub sunucusuna HTTP 403 veriyor, ulusal kanalların GitHub'dan okunabilen tam-gün kaynağı TV+). Bir kaynağın boş bıraktığı saat (ör. Digiturk'ün vermediği gece yarısını aşan akşam dizisi), o saatte başlayan programla diğer kaynaktan doldurulur
   ve Tivibu (Tivibu Spor, Tivibu Spor 1–4, Eurosport, FB TV, HT Spor, Fight Network…) — yayıncıların herkese açık
   yayın akışı sayfaları. TV+ ve Tivibu yalnız bugünü verir; geçmiş, önceki derlemeden korunur. Anahtar, hesap, kullanıcı ya da IPTV sağlayıcı verisi yoktur; yalnız program adı, saati ve
   canlı/bant bilgisi alınır.

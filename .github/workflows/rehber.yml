@@ -7,6 +7,10 @@ on:
   schedule:
     - cron: '7 */3 * * *'
   workflow_dispatch:
+  # Derleyici degisince beklemeden yeniden derlenir (yeni kaynak / duzeltme hemen telefona ve TV'ye ulassin).
+  push:
+    branches: [main]
+    paths: ['build-rehber.cjs','build-spor-dunya.cjs','.github/workflows/rehber.yml']
 permissions:
   contents: write
 concurrency:

@@ -63,7 +63,10 @@ function parseDsmart(json,dayStart){
   const name=decode(c.channel_name);if(!name||/^(test|epg test)$/i.test(name))continue;
   const rows=[];let prev=-1,shift=0;
   for(const s of c.schedule||[]){
-   const t=/T(\d\d):(\d\d)/.exec(String(s.start_date||''));const d=/^(\d+):(\d\d)/.exec(String(s.duration||''));if(!t||!d)continue;
+   // Gece yarısını aşan programın süresi "-1 day, 4:15:00" gibi gelir (4.12.2026: Show TV 20:00 Kızılcık Şerbeti; Star, Kanal 7
+   // akşam kuşağı). Gün kısmı şablon hatasıdır, saat kısmı doğru süredir (20:00 + 4:15 = 00:15, ertesi günün ilk programı).
+   // Bu biçim okunmadığı için akşam dizileri hiç alınmıyordu.
+   const t=/T(\d\d):(\d\d)/.exec(String(s.start_date||''));const d=/^(?:-?\d+ days?, )?(\d+):(\d\d)/.exec(String(s.duration||''));if(!t||!d)continue;
    let at=((+t[1])*60+(+t[2])-21*60+1440)%1440;if(at<prev)shift+=1440;prev=at;at+=shift;
    const dur=(+d[1])*60+(+d[2]);if(dur<=0)continue;
    let title=decode(s.program_name).replace(/''/g,'"');if(!title)continue;
@@ -99,9 +102,13 @@ function parseTvplus(html){
   const genre=decode(p.genres||'');programmes.push({start,end:stop,title,info:genre&&fold(genre)!=='spor'?genre.slice(0,60):'',airing});}
  return {name,programmes};
 }
-/** TV+ liste sayfasındaki kanal bağlantılarından alınacak olanlar (kimlik numaraları değişebildiği için sayfadan okunur). */
-const TVPLUS_WANTED=/^(?:s-sport(?:-\d+)?|tabii-spor(?:-\d+)?|tabii-tv|sports-tv(?:-hd)?)--\d+$/;
-function tvplusSlugs(listHtml){return [...new Set([...String(listHtml).matchAll(/yayin-akisi\/([a-z0-9-]+--\d+)/g)].map(m=>m[1]))].filter(s=>TVPLUS_WANTED.test(s));}
+/**
+ * TV+ liste sayfasındaki BÜTÜN kanallar (kimlik numaraları değişebildiği için sayfadan okunur; 4.12.2026'da 152 kanal).
+ * Neden hepsi (4.12.2026): GitHub görevinde Digiturk ve D-Smart HTTP 403 veriyor (GitHub sunucularını engelliyorlar); ulusal
+ * kanallar (ATV, Star, Show TV, Kanal 7, Beyaz TV…) yalnız eski derlemelerden taşınıyor, ATV hiç yoktu. TV+ GitHub'dan okunabiliyor
+ * ve gece yarısını aşan programı da kesin saatleriyle veriyor. Sayfa başına ~170 KB / ~1 sn: 152 kanal ≈ 3,5 dk (görev sınırı 20 dk).
+ */
+function tvplusSlugs(listHtml){return [...new Set([...String(listHtml).matchAll(/yayin-akisi\/([a-z0-9-]+--\d+)/g)].map(m=>m[1]))];}
 /**
  * Tivibu (Türk Telekom) "Spor Kanalları" sayfası → [{name, programmes}]. Tivibu Spor, Tivibu Spor 1–4 ve diğer spor kanallarının
  * BUGÜNKÜ akışını verir. Saatler yalnız "SS:DD" (Türkiye saati) olduğu için gün şöyle bulunur: liste günün 00:00'ında başlar;
@@ -193,18 +200,44 @@ const ALIASES={
  'beIN SPORTS 1':['beIN SPORT 1','Bein Sports 1','beIN 1','beIN SPORTS','beIN SPORTS 4K'],
  'S SPORT':['S Sport 1','SSport','S Spor','SSPORT 1','S SPORT1'],'S SPORT 2':['SSport 2','S Spor 2','SSPORT2','S SPORT2'],'tabii spor':['tabii spor 1','Tabii Spor HD'],
  'Haber Türk':['Habertürk'],'a Haber':['A Haber'],'a Spor':['A Spor'],'Trt Spor Yıldız':['TRT Spor Yıldız','TRT Spor 2'],'TRT 3 Spor':['TRT 3'],
+ // D-Smart "Star" yazar; Digiturk ve TV+ "STAR TV". Aynı kanal (ayrı satır kalınca boşluklar birbirinden doldurulamıyordu).
+ 'Star':['STAR TV','Star TV'],
 };
+/**
+ * BOŞLUK DOLDURMA (4.12.2026): bir kanal asıl kaynağında (ilk gelen) var ama bazı saatleri boşsa, o boşlukta BAŞLAYAN program
+ * diğer tam-gün kaynaklardan alınır. Görülen: Digiturk gece yarısını aşan akşam programını hiç listelemiyor (Show TV 20:00'de,
+ * ATV 21:50'de, Star 22:15'te bitiyordu); D-Smart ve TV+ aynı programı veriyor. Kurallar: asıl kaynağın programı olan saate
+ * dokunulmaz; 10 dk'dan kısa yuvarlama boşlukları doldurulmaz; boşluk öncesindeki programın devamı (aynı ad) eklenmez. Fazla uzun
+ * gelen satır, birleştirmenin sonunda bir sonraki programın başında kırpılır. Spor Ekranı (yalnız etkinlik saati) dolgu yapmaz.
+ */
+const FILL_SOURCES=new Set(['digiturk','dsmart','tvplus','tivibu']);
+const GAP_MIN=10*MIN;
+function fillGaps(programmes,candidates){
+ const base=programmes.filter(p=>p.end>p.start).sort((a,b)=>a.start-b.start);let added=0;
+ for(const x of [...(candidates||[])].sort((a,b)=>a.start-b.start)){
+  if(!(x.end>x.start))continue;
+  if(base.some(p=>p.start<=x.start&&x.start<p.end))continue;
+  const next=base.find(p=>p.start>x.start);if(next&&next.start-x.start<GAP_MIN)continue;
+  let prev=null;for(const p of base)if(p.end<=x.start)prev=p;
+  if(prev&&fold(prev.title)===fold(x.title)&&x.start-prev.end<GAP_MIN)continue;
+  base.push(x);base.sort((a,b)=>a.start-b.start);added++;
+ }
+ return {programmes:base,added};
+}
 /** Kaynak önceliğiyle birleştirir: aynı kanal (aynı anahtar) ilk gelen kaynaktan alınır; adlar ve takma adlar birikir. */
 function mergeSources(sources){
  const byKey=new Map();
  for(const {source,channels} of sources)for(const ch of channels){
   const names=[ch.name,...(ALIASES[ch.name]||[])];const keys=[...new Set(names.map(aliasKey).filter(k=>k.length>=2))];if(!keys.length)continue;
   const hit=keys.map(k=>byKey.get(k)).find(Boolean);
-  if(hit){if(hit.source===source){for(const p of ch.programmes)hit.programmes.push(p);}for(const n of names)if(!hit.names.some(x=>aliasKey(x)===aliasKey(n)))hit.names.push(n);for(const k of keys)if(!byKey.has(k))byKey.set(k,hit);continue;}
-  const row={id:'res.'+keys[0],source,names:[...names],programmes:[...ch.programmes]};for(const k of keys)byKey.set(k,row);
+  if(hit){if(hit.source===source){for(const p of ch.programmes)hit.programmes.push(p);}
+   else if(FILL_SOURCES.has(source)&&FILL_SOURCES.has(hit.source))for(const p of ch.programmes)hit.fill.push(p);
+   for(const n of names)if(!hit.names.some(x=>aliasKey(x)===aliasKey(n)))hit.names.push(n);for(const k of keys)if(!byKey.has(k))byKey.set(k,hit);continue;}
+  const row={id:'res.'+keys[0],source,names:[...names],programmes:[...ch.programmes],fill:[]};for(const k of keys)byKey.set(k,row);
  }
  const out=[...new Set(byKey.values())];
  for(const c of out){const seen=new Set();c.programmes=c.programmes.filter(p=>p.end>p.start).sort((a,b)=>a.start-b.start).filter(p=>{const k=p.start+'|'+fold(p.title);if(seen.has(k))return false;seen.add(k);return true;});
+  const f=fillGaps(c.programmes,c.fill);c.programmes=f.programmes;c.filled=f.added;delete c.fill;
   // Bir sonraki program başlamadan bitmeyen satır kırpılır (üst üste binme olmasın).
   for(let i=0;i<c.programmes.length-1;i++)if(c.programmes[i].end>c.programmes[i+1].start)c.programmes[i]={...c.programmes[i],end:c.programmes[i+1].start};
   c.programmes=c.programmes.filter(p=>p.end>p.start);}
@@ -240,10 +273,15 @@ function withPrevious(merged,prevXml,now,from,until){
  const old=previousProgrammes(prevXml,from,until);const names=previousChannels(prevXml);let kept=0,revived=0;const have=new Set(merged.map(c=>c.id));
  for(const c of merged){const past=old.get(c.id);if(!past)continue;const first=c.programmes[0].start;const add=past.filter(p=>p.start<first);if(!add.length)continue;
   const last=add[add.length-1];if(last.end>first)add[add.length-1]={...last,end:first};c.programmes=[...add.filter(p=>p.end>p.start),...c.programmes];kept+=add.length;}
- for(const [id,list] of old){if(have.has(id)||!names.get(id)?.length||!list.some(p=>p.end>now))continue;merged.push({id,source:'onceki',names:names.get(id),programmes:list});revived++;}
+ // Aynı kanal bu derlemede BAŞKA kimlikle geldiyse eski kopya diriltilmez (4.12.2026: D-Smart "Star" artık "STAR TV" ile tek kanal;
+ // eski "res.star" satırı ikinci, bayat bir Star kanalı olarak geri geliyordu).
+ const taken=new Set();for(const c of merged)for(const n of c.names)taken.add(aliasKey(n));
+ for(const [id,list] of old){if(have.has(id)||!names.get(id)?.length||!list.some(p=>p.end>now))continue;
+  if(names.get(id).some(n=>taken.has(aliasKey(n))))continue;
+  merged.push({id,source:'onceki',names:names.get(id),programmes:list});revived++;}
  merged.sort((a,b)=>a.id<b.id?-1:1);return {kept,revived};
 }
-module.exports={fold,aliasKey,decode,trDayStart,xmltvTime,digiturkProgramme,parseDigiturk,parseDsmart,parseTvplus,tvplusSlugs,parseTivibu,parseSporekrani,overlayEvents,markEventOnly,mergeSources,toXmltv,previousProgrammes,previousChannels,withPrevious,ALIASES};
+module.exports={fold,aliasKey,decode,trDayStart,xmltvTime,digiturkProgramme,parseDigiturk,parseDsmart,parseTvplus,tvplusSlugs,parseTivibu,parseSporekrani,overlayEvents,markEventOnly,mergeSources,fillGaps,toXmltv,previousProgrammes,previousChannels,withPrevious,ALIASES};
 
 // ---------------------------------------------------------------- çalıştırma
 function get(url,headers={},depth=0){return new Promise((res,rej)=>{const req=https.get(url,{headers:{'User-Agent':UA,'Accept-Language':'tr-TR,tr;q=0.9',...headers},timeout:60000},r=>{
@@ -269,7 +307,8 @@ async function main(){
     const parsed=parseDsmart(JSON.parse(text),day);if(!parsed.length)throw new Error('veri okundu ama kanal bulunamadı');channels.push(...parsed);days++;}
    catch(e){err=String(e.message||e).slice(0,120);console.log('D-Smart',ymd(day),'HATA',err);}}
   sources.push({source:'dsmart',channels});status.sources.push({name:'dsmart',days,channels:new Set(channels.map(c=>c.name)).size,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
- // 3) TV+ (Turkcell): S Sport, S Sport 2, tabii spor — kanal sayfaları (yalnız bugünün akışını verir; geçmiş önceki derlemeden korunur)
+ // 3) TV+ (Turkcell): listedeki BÜTÜN kanallar (ulusal, haber, spor, çocuk, belgesel) — kanal sayfaları. Yalnız bugünün akışını
+ //    verir; geçmiş önceki derlemeden korunur. GitHub'dan okunabilen tek tam-gün ulusal kaynak (Digiturk / D-Smart 403 veriyor).
  {const channels=[];let err='';let ok=0;
   try{const slugs=tvplusSlugs(await retry(()=>get('https://tvplus.com.tr/canli-tv/yayin-akisi')));if(!slugs.length)throw new Error('kanal bağlantıları bulunamadı');
    for(const slug of slugs){
@@ -293,7 +332,7 @@ async function main(){
    await new Promise(r=>setTimeout(r,600));}
   sources.push({source:'sporekrani',channels:events});status.sources.push({name:'sporekrani',days,channels:events.length,programmes:events.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
  if(!status.sources.some(s=>s.days>0)){console.log('Hiçbir kaynak okunamadı; önceki dosya korunuyor.');process.exitCode=2;return;}
- const merged=mergeSources(sources);
+ const merged=mergeSources(sources);status.gapFilled=merged.reduce((n,c)=>n+(c.filled||0),0);
  status.overlaid=overlayEvents(merged,events);
  markEventOnly(merged);
  // Önceki derlemeyle tamamla: son 2 günün geçmişi korunur; bu çalışmada okunamayan kaynağın kanalları eski verisiyle kalır.
@@ -304,6 +343,7 @@ async function main(){
  fs.writeFileSync(path.join(OUT,'rehber-tr.xml.gz'),gzipSync(Buffer.from(text,'utf8'),{level:9}));
  status.channels=merged.length;status.programmes=merged.reduce((n,c)=>n+c.programmes.length,0);status.keptFromPrevious=kept;status.revivedChannels=revived;status.bySource=Object.fromEntries(['digiturk','dsmart','tvplus','tivibu','sporekrani','onceki'].map(s=>[s,merged.filter(c=>c.source===s).length]));
  fs.writeFileSync(path.join(OUT,'rehber-durum.json'),JSON.stringify(status)+'\n');
+ console.log('boşluk doldurma:',status.gapFilled,'program başka kaynaktan eklendi');
  console.log('rehber:',merged.length,'kanal,',status.programmes,'program,',(text.length/1e6).toFixed(2),'MB →',(fs.statSync(path.join(OUT,'rehber-tr.xml.gz')).size/1024).toFixed(0),'KB · önceki derlemeden korunan:',kept);
  console.log(JSON.stringify(status.sources));
 }
