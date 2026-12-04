@@ -201,7 +201,9 @@ const ALIASES={
  'S SPORT':['S Sport 1','SSport','S Spor','SSPORT 1','S SPORT1'],'S SPORT 2':['SSport 2','S Spor 2','SSPORT2','S SPORT2'],'tabii spor':['tabii spor 1','Tabii Spor HD'],
  'Haber Türk':['Habertürk'],'a Haber':['A Haber'],'a Spor':['A Spor'],'Trt Spor Yıldız':['TRT Spor Yıldız','TRT Spor 2'],'TRT 3 Spor':['TRT 3'],
  // D-Smart "Star" yazar; Digiturk ve TV+ "STAR TV". Aynı kanal (ayrı satır kalınca boşluklar birbirinden doldurulamıyordu).
- 'Star':['STAR TV','Star TV'],
+ // TV+ ve Digiturk yalnız "STAR TV" yazar: D-Smart okunamadığında da (GitHub'da 403) "Star" adı bu kanala bağlı kalsın, eski
+ // "res.star" kopyası ikinci bir Star kanalı olarak diriltilmesin.
+ 'Star':['STAR TV','Star TV'],'STAR TV':['Star'],
 };
 /**
  * BOŞLUK DOLDURMA (4.12.2026): bir kanal asıl kaynağında (ilk gelen) var ama bazı saatleri boşsa, o boşlukta BAŞLAYAN program
