@@ -8,12 +8,29 @@
 const {gzipSync,gunzipSync}=require('node:zlib');const fs=require('node:fs');const path=require('node:path');const https=require('node:https');
 const {fold,aliasKey,decode,xmltvTime}=require('./build-rehber.cjs');
 const OUT=path.join(__dirname,'cikti');const H=3600000;
-/** epgshare01 dosyası → sağlayıcının kullandığı ülke önekleri. DE: Alman kanalları sağlayıcıda çoğu zaman öneksiz de yazılır. */
-const COUNTRIES=[['UK1',['UK']],['IE1',['IE','UK']],['DE1',['DE','']],['FR1',['FR']],['ES1',['ES']],['GR1',['GR']],['AL1',['AL']],['HR1',['HR']],['RS1',['SRB','RS']],['RO1',['RO']],['BG1',['BG']],['NL1',['NL','BE']]];
-const SPORT=/\bsports?\b|\bspor\b|sportklub|sport ?klub|arena|eurosport|dazn|\bbein\b|sky ?sp|premier sports|eleven|nova ?sport|novasports|digi ?sport|diema|cosmote ?sport|tring ?sport|kujtesa|super ?sport|setanta|canal\+ ?(?:sport|foot)|rmc ?sport|l'?equipe|teledeporte|\bgol\b|movistar ?(?:deportes|laliga|liga|f1|golf|vamos)|laliga|tnt sports|viaplay|tennis|\bgolf\b|racing|\bnba\b|\bnfl\b|\bnhl\b|\bmlb\b|\bufc\b|\bwwe\b|motorsport|automoto|\bf1\b|fight|boxnation|ziggo ?sport|max ?sport|ring ?bg|look ?sport|prima ?sport|pro ?arena|k-?sport|art ?sport|oversport|extreme sports|edge sport|\bkhl\b|sportdigital|magenta ?sport|\bdyn\b|sport1|\bmutv\b|\blfc ?tv\b|chelsea tv|real madrid|barca ?tv|club tv|equidia|automoto|sportska|ziggo/i;
+/**
+ * epgshare01 dosyası → sağlayıcının kullandığı ülke önekleri [, seçenek]. DE: Alman kanalları sağlayıcıda çoğu zaman öneksiz de yazılır.
+ * 7.12.2026 akşam (3.12 telefon kaydı: 667 spor kanalının 297'si hâlâ akışsız; ~175'i maç başına açılan etkinlik kanalı, onların
+ * sabit akışı hiçbir yerde yok) eklenenler — seçenekte `only`: yalnız bu kimlikler (dosyanın gerisi başka ülkenin / dilin),
+ * `clean`: adın sağlayıcının yazışına çevrilmesi:
+ *  · CH1, FR önekiyle YALNIZ Fransızca spor kanalları (Automoto, Equidia Live, Infosport+, L'Equipe, Golf+, Canal+ Sport):
+ *    FR1 dosyasında bu kanalların programı yok; İsviçre dosyası Fransız yayınının aynısını veriyor.
+ *  · SPORTKLUB1, HR önekiyle YALNIZ Hırvat Sport Klub 1–6 ve Golf ("SK 1 HD (HR)" → "Sport Klub 1"). Sırp Sport Klub'ın
+ *    programı FARKLI olduğu için SRB kanallarına bağlanmaz (yanlış maç göstermektense akış yok).
+ *  · BE2 (Belçika): Voo Sport World vb. NL1'den ÖNCE: Belçika kanalının akışı Belçika dosyasından.
+ */
+const SK_CLEAN=n=>n.replace(/\((?:Portals?|HR|BIH\/SI)\)/gi,' ').replace(/\s+HR\s*$/i,'').replace(/^\s*SK\b/i,'Sport Klub').replace(/\s+/g,' ').trim();
+const COUNTRIES=[['UK1',['UK']],['IE1',['IE','UK']],['DE1',['DE','']],['FR1',['FR']],
+ ['CH1',['FR'],{only:/^(?:AUTOMOTO|Equidia\.Live|infosport\+|L'Equipe|GOLF\+|CANAL\+\.Sport(?:\.360)?)\.ch$/i}],
+ ['ES1',['ES']],['GR1',['GR']],['AL1',['AL']],['HR1',['HR']],
+ ['SPORTKLUB1',['HR'],{only:/^SK\.(?:[1-6]\.|Golf\.)/i,clean:SK_CLEAN}],
+ ['RS1',['SRB','RS']],['RO1',['RO']],['BG1',['BG']],['BE2',['BE']],['NL1',['NL','BE']]];
+const SPORT=/\bsports?\b|\bspor\b|sportklub|sport ?klub|arena|eurosport|dazn|\bbein\b|sky ?sp|premier sports|eleven|nova ?sport|novasports|digi ?sport|diema|cosmote ?sport|tring ?sport|kujtesa|super ?sport|setanta|canal\+ ?(?:sport|foot)|rmc ?sport|l'?equipe|teledeporte|\bgol\b|movistar ?(?:deportes|laliga|liga|f1|golf|vamos)|laliga|tnt sports|viaplay|tennis|\bgolf\b|racing|\bnba\b|\bnfl\b|\bnhl\b|\bmlb\b|\bufc\b|\bwwe\b|motorsport|automoto|\bf1\b|fight|boxnation|ziggo ?sport|max ?sport|ring ?bg|look ?sport|prima ?sport|pro ?arena|k-?sport|art ?sport|oversport|extreme sports|edge sport|\bkhl\b|sportdigital|magenta ?sport|\bdyn\b|sport1|\bmutv\b|\blfc ?tv\b|chelsea tv|real madrid|barca ?tv|club tv|equidia|automoto|sportska|ziggo|esports|digi ?4k|voo ?sport/i;
+/** Program değil, yer tutucu ("açıklanacak"): bu satırlar yazılmaz; yalnız bunlardan oluşan kanal dosyaya girmez. */
+const PLACEHOLDER=/^(?:no data|no information|tba|to be announced|wordt aangekondigd|-)$/i;
 const NOT_SPORT=/gold\b|premiere\b|cine|film|movie|kids|junior|music|news(?! hd)|shop|xxx|adult|penthouse/i;
 /** Bir kanal için yazılacak adlar: kendi adları, kimlikten türeyen ad, "(RS)" gibi eksler atılmış hâli, SPORT/SPORTS ikilisi; her biri ülke önekiyle. */
-function namesFor(id,names,prefixes){
+function namesFor(id,names,prefixes,clean=n=>n){
  const base=new Set();
  // Her kural, o ana kadar türeyen BÜTÜN adlara sırayla uygulanır ("LFCTV HD" → "LFCTV" → "LFC").
  const rules=[
@@ -25,28 +42,28 @@ function namesFor(id,names,prefixes){
   x=>/\bsports\b/i.test(x)?x.replace(/\bsports\b/ig,'Sport'):/\bsport\b/i.test(x)?x.replace(/\bsport\b/ig,'Sports'):x,
  ];
  const variants=n=>{let v=new Set([n]);for(const r of rules)for(const x of [...v])v.add(r(x));return [...v].map(x=>x.replace(/\s+/g,' ').trim()).filter(x=>x.length>=2);};
- const add=n=>{n=decode(n).replace(/\s*\((?:[A-Z]{2,3}|\d+p)\)\s*/g,' ').replace(/\s+/g,' ').trim();if(n.length<2)return;for(const v of variants(n))base.add(v);};
+ const add=n=>{n=clean(decode(n)).replace(/\s*\((?:[A-Z]{2,3}|\d+p)\)\s*/g,' ').replace(/\s+/g,' ').trim();if(n.length<2)return;for(const v of variants(n))base.add(v);};
  for(const n of names)add(n);add(String(id).replace(/\.[a-z]{2,3}$/i,'').replace(/[._]+/g,' '));
  // Aynı anahtara düşen yazılışlardan biri yeter (dosya küçük kalır).
  const out=new Map();for(const n of base)for(const p of prefixes){const name=p?`${p} ${n}`:n;const k=aliasKey(name);if(k.length>=2&&!out.has(k))out.set(k,name);}
  return [...out.values()];
 }
 const t14=v=>{const m=/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\s*([+-])(\d\d)(\d\d)/.exec(String(v).trim());if(!m)return NaN;const ms=Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5],+m[6]);const off=((+m[8])*60+(+m[9]))*60000;return m[7]==='+'?ms-off:ms+off;};
-/** Bir ülke dosyası → spor kanalları {id, names, programmes}. Zaman penceresi: from..until (UTC ms). */
-function sportChannels(xml,prefixes,from,until,skipKeys){
+/** Bir ülke dosyası → spor kanalları {id, names, programmes}. Zaman penceresi: from..until (UTC ms). opts: COUNTRIES'teki seçenek. */
+function sportChannels(xml,prefixes,from,until,skipKeys,opts={}){
  const out=new Map();
  for(const m of xml.matchAll(/<channel id="([^"]+)">([\s\S]*?)<\/channel>/g)){const id=decode(m[1]);const names=[...m[2].matchAll(/<display-name[^>]*>([^<]+)</g)].map(n=>decode(n[1]));
-  const text=id+' '+names.join(' ');if(!SPORT.test(text)||NOT_SPORT.test(names[0]||id))continue;
-  const all=namesFor(id,names,prefixes).filter(n=>!skipKeys.has(aliasKey(n)));if(!all.length)continue;out.set(id,{id,names:all,programmes:[]});}
+  const text=id+' '+names.join(' ');if(opts.only?!opts.only.test(id):(!SPORT.test(text)||NOT_SPORT.test(names[0]||id)))continue;
+  const all=namesFor(id,names,prefixes,opts.clean).filter(n=>!skipKeys.has(aliasKey(n)));if(!all.length)continue;out.set(id,{id,names:all,programmes:[]});}
  for(const m of xml.matchAll(/<programme\b([^>]*)>([\s\S]*?)<\/programme>/g)){
   const a=m[1];const ch=decode((/channel="([^"]+)"/.exec(a)||[])[1]);const c=out.get(ch);if(!c)continue;
   const start=t14((/start="([^"]+)"/.exec(a)||[])[1]),end=t14((/stop="([^"]+)"/.exec(a)||[])[1]);if(!(end>start)||end<from||start>until)continue;
-  const title=decode((/<title[^>]*>([\s\S]*?)<\/title>/.exec(m[2])||[])[1]);if(!title||/^(no data|no information|tba|-)$/i.test(title))continue;
+  const title=decode((/<title[^>]*>([\s\S]*?)<\/title>/.exec(m[2])||[])[1]);if(!title||PLACEHOLDER.test(title.trim()))continue;
   const desc=decode((/<desc[^>]*>([\s\S]*?)<\/desc>/.exec(m[2])||[])[1]).slice(0,160);
   c.programmes.push({start,end,title,info:desc,airing:null});}
  return [...out.values()].filter(c=>c.programmes.length);
 }
-module.exports={namesFor,sportChannels,t14,SPORT,COUNTRIES};
+module.exports={namesFor,sportChannels,t14,SPORT,COUNTRIES,SK_CLEAN,PLACEHOLDER};
 
 function getBuf(url){return new Promise((res,rej)=>{const req=https.get(url,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0'},timeout:180000},r=>{if(r.statusCode!==200){r.resume();return rej(new Error('HTTP '+r.statusCode));}const c=[];r.on('data',x=>c.push(x));r.on('end',()=>res(Buffer.concat(c)));});req.on('error',rej);req.on('timeout',()=>req.destroy(new Error('zaman aşımı')));});}
 async function main(){
@@ -54,9 +71,9 @@ async function main(){
  // Türkiye resmî rehberindeki kanal anahtarları atlanır (öneksiz Alman adı Türk kanalının akışını ezmesin).
  const skip=new Set();try{const x=gunzipSync(fs.readFileSync(path.join(OUT,'rehber-tr.xml.gz'))).toString('utf8');for(const m of x.matchAll(/<display-name[^>]*>([^<]+)</g))skip.add(aliasKey(decode(m[1])));}catch{}
  const channels=[];const seen=new Set();
- for(const [file,prefixes] of COUNTRIES){
+ for(const [file,prefixes,opts] of COUNTRIES){
   try{const xml=gunzipSync(await getBuf(`https://epgshare01.online/epgshare01/epg_ripper_${file}.xml.gz`)).toString('utf8');
-   const list=sportChannels(xml,prefixes,from,until,skip);let added=0;
+   const list=sportChannels(xml,prefixes,from,until,skip,opts);let added=0;
    for(const c of list){const names=c.names.filter(n=>!seen.has(aliasKey(n)));if(!names.length)continue;for(const n of names)seen.add(aliasKey(n));channels.push({...c,id:`dunya.${file.toLowerCase()}.${aliasKey(c.names[0])}`,names});added++;}
    status.countries.push({file,channels:added,programmes:list.reduce((n,c)=>n+c.programmes.length,0)});}
   catch(e){status.countries.push({file,error:String(e.message||e).slice(0,120)});console.log(file,'HATA',e.message);}
