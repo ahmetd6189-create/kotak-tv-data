@@ -10,7 +10,7 @@ on:
   # Derleyici degisince beklemeden yeniden derlenir (yeni kaynak / duzeltme hemen telefona ve TV'ye ulassin).
   push:
     branches: [main]
-    paths: ['build-rehber.cjs','build-spor-dunya.cjs','.github/workflows/rehber.yml']
+    paths: ['build-rehber.cjs','build-spor-dunya.cjs','spor-ek.channels.xml','.github/workflows/rehber.yml']
 permissions:
   contents: write
 concurrency:
@@ -19,7 +19,7 @@ concurrency:
 jobs:
   rehber:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -32,6 +32,21 @@ jobs:
           curl -fsSL -o cikti/spor-dunya.xml.gz "https://raw.githubusercontent.com/${{ github.repository }}/rehber/spor-dunya.xml.gz" || { rm -f cikti/spor-dunya.xml.gz; echo "onceki dunya spor rehberi yok"; }
       - name: Rehberi derle
         run: node build-rehber.cjs
+      # 10.12.2026: epgshare01'de olmayan sabit spor kanallari (M+ Deportes 4-6, ART Sport, RTSH Sport, Tring Sport News, RMC Sport 2;
+      # liste: spor-ek.channels.xml). iptv-org/epg toplayicisi (Unlicense) SABIT bir surumde calisir; okunamazsa adim atlanir,
+      # build-spor-dunya.cjs dosya yoksa ek kanallari yazmaz (durum dosyasinda "EK" satiri).
+      - name: Ek spor kanallari (iptv-org/epg; okunamazsa atlanir, gorev durmaz)
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          HUSKY: '0'
+        run: |
+          git clone -q https://github.com/iptv-org/epg.git ../iptv-epg
+          cd ../iptv-epg
+          git checkout -q aa6b9518072cdcdd30815689a119fb39460daf3e
+          npm ci --no-audit --no-fund --loglevel=error
+          npm run grab --- --channels="$GITHUB_WORKSPACE/spor-ek.channels.xml" --output="$GITHUB_WORKSPACE/cikti/spor-ek.xml" --days=3 --maxConnections=2 --timeout=20000
+          ls -l "$GITHUB_WORKSPACE/cikti/spor-ek.xml"
       - name: Dunya spor rehberini derle (okunamazsa onceki dosya kalir, gorev durmaz)
         run: node build-spor-dunya.cjs || echo "dunya spor rehberi bu kez derlenemedi; onceki dosya korunuyor"
       - name: Yayinla (rehber dali, tek kayit)

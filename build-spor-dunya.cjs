@@ -40,6 +40,8 @@ function namesFor(id,names,prefixes,clean=n=>n){
   x=>/\S{3}\s?tv$/i.test(x)?x.replace(/\s?tv$/i,''):x,                                // "LFCTV" → "LFC"
   x=>/[a-z]\s1$/i.test(x)?x.replace(/\s1$/,''):x,                                      // "Ziggo Sport 1" = sağlayıcının "Ziggo Sport"u
   x=>/\bsports\b/i.test(x)?x.replace(/\bsports\b/ig,'Sport'):/\bsport\b/i.test(x)?x.replace(/\bsport\b/ig,'Sports'):x,
+  // 10.12.2026 telefonda: sağlayıcı "UK: Premiere Sports 1" yazıyor (UK1'de "Premier Sports 1 HD"); aynı kanal.
+  x=>/^premier sports?\b/i.test(x)?x.replace(/^premier/i,'Premiere'):x,
  ];
  const variants=n=>{let v=new Set([n]);for(const r of rules)for(const x of [...v])v.add(r(x));return [...v].map(x=>x.replace(/\s+/g,' ').trim()).filter(x=>x.length>=2);};
  const add=n=>{n=clean(decode(n)).replace(/\s*\((?:[A-Z]{2,3}|\d+p)\)\s*/g,' ').replace(/\s+/g,' ').trim();if(n.length<2)return;for(const v of variants(n))base.add(v);};
@@ -63,7 +65,23 @@ function sportChannels(xml,prefixes,from,until,skipKeys,opts={}){
   c.programmes.push({start,end,title,info:desc,airing:null});}
  return [...out.values()].filter(c=>c.programmes.length);
 }
-module.exports={namesFor,sportChannels,t14,SPORT,COUNTRIES,SK_CLEAN,PLACEHOLDER};
+/**
+ * EK kanallar (10.12.2026): epgshare01'de olmayan sabit spor kanalları, iptv-org/epg toplayıcısıyla çekilir (rehber.yml adımı
+ * cikti/spor-ek.xml yazar; okunamazsa dosya yoktur ve bu kısım atlanır). spor-ek.channels.xml'deki lang → sağlayıcının ülke öneki.
+ * Toplayıcı çıktısında kanal kimliği xmltv_id (yoksa site_id) olabilir: ikisi de kabul edilir.
+ */
+const EK_PREFIX={es:['ES'],sq:['AL'],fr:['FR'],en:['UK']};
+const escRe=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+function ekGroups(channelsXml){
+ const groups=new Map();
+ for(const m of channelsXml.matchAll(/<channel\b([^>]*)>([^<]*)<\/channel>/g)){
+  const a=m[1];const lang=(/\blang="([^"]+)"/.exec(a)||[])[1];const prefixes=EK_PREFIX[lang];if(!prefixes)continue;
+  const ids=[(/\bxmltv_id="([^"]+)"/.exec(a)||[])[1],(/\bsite_id="([^"]+)"/.exec(a)||[])[1]].filter(Boolean).map(decode);
+  const k=prefixes.join(',');const g=groups.get(k)||{prefixes,ids:[]};g.ids.push(...ids);groups.set(k,g);
+ }
+ return [...groups.values()].map(g=>({prefixes:g.prefixes,only:new RegExp(`^(?:${g.ids.map(escRe).join('|')})$`)}));
+}
+module.exports={namesFor,sportChannels,t14,SPORT,COUNTRIES,SK_CLEAN,PLACEHOLDER,ekGroups};
 
 function getBuf(url){return new Promise((res,rej)=>{const req=https.get(url,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0'},timeout:180000},r=>{if(r.statusCode!==200){r.resume();return rej(new Error('HTTP '+r.statusCode));}const c=[];r.on('data',x=>c.push(x));r.on('end',()=>res(Buffer.concat(c)));});req.on('error',rej);req.on('timeout',()=>req.destroy(new Error('zaman aşımı')));});}
 async function main(){
@@ -78,6 +96,17 @@ async function main(){
    status.countries.push({file,channels:added,programmes:list.reduce((n,c)=>n+c.programmes.length,0)});}
   catch(e){status.countries.push({file,error:String(e.message||e).slice(0,120)});console.log(file,'HATA',e.message);}
  }
+ // EK kanallar (iptv-org/epg çıktısı): ülke dosyalarından SONRA, aynı ad zaten varsa ülke dosyasınınki kalır.
+ const ekFile=path.join(OUT,'spor-ek.xml');
+ if(fs.existsSync(ekFile)){
+  try{const xml=fs.readFileSync(ekFile,'utf8');let added=0,programmes=0;
+   for(const g of ekGroups(fs.readFileSync(path.join(__dirname,'spor-ek.channels.xml'),'utf8'))){
+    for(const c of sportChannels(xml,g.prefixes,from,until,skip,{only:g.only})){const names=c.names.filter(n=>!seen.has(aliasKey(n)));if(!names.length)continue;
+     for(const n of names)seen.add(aliasKey(n));channels.push({...c,id:`dunya.ek.${aliasKey(c.names[0])}`,names});added++;programmes+=c.programmes.length;}
+   }
+   status.countries.push({file:'EK',channels:added,programmes});}
+  catch(e){status.countries.push({file:'EK',error:String(e.message||e).slice(0,120)});console.log('EK HATA',e.message);}
+ }else status.countries.push({file:'EK',error:'spor-ek.xml yok (toplayıcı bu kez çalışmadı)'});
  if(!channels.length){console.log('Hiçbir ülke dosyası okunamadı; önceki dosya korunuyor.');process.exitCode=2;return;}
  const lines=['<?xml version="1.0" encoding="UTF-8"?>',`<tv generator-info-name="Kotak TV dunya spor" date="${xmltvTime(now)}">`];const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
  for(const c of channels){lines.push(`<channel id="${esc(c.id)}">`);for(const n of c.names)lines.push(`<display-name>${esc(n)}</display-name>`);lines.push('</channel>');}

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Kotak TV dünya spor rehberine EK kanallar (10.12.2026). epgshare01 ülke dosyalarında OLMAYAN, sağlayıcıda sabit yayın yapan spor
+  kanalları; akış iptv-org/epg toplayıcısıyla (Unlicense, herkese açık rehber siteleri) çekilir. Telefonda ölçüldü (9236):
+  668 spor kanalının 270'i akışsızdı; büyük kısmı maç başına açılan etkinlik kanalı (Amazon Prime 1-20, DAZN/Viaplay/RTL+ Event,
+  Canal Play, RMC Sport Live 5-14…), onların sabit akışı hiçbir kaynakta yok. Buradakiler sabit kanallar.
+  lang → sağlayıcının ülke öneki (build-spor-dunya.cjs EK_PREFIX): es → ES, sq → AL, fr → FR.
+-->
+<channels>
+  <channel site="movistarplus.es" lang="es" xmltv_id="Deportes4porMovistarPlus.es@SD" site_id="USOP3">M+ Deportes 4</channel>
+  <channel site="movistarplus.es" lang="es" xmltv_id="Deportes5porMovistarPlus.es@SD" site_id="USOP11">M+ Deportes 5</channel>
+  <channel site="movistarplus.es" lang="es" xmltv_id="Deportes6porMovistarPlus.es@SD" site_id="MULTI8">M+ Deportes 6</channel>
+  <channel site="tvprofil.com" lang="sq" xmltv_id="ARTSport1.al@SD" site_id="al/programacioni#art-sport-1">ART Sport 1</channel>
+  <channel site="tvprofil.com" lang="sq" xmltv_id="ARTSport2.al@SD" site_id="al/programacioni#art-sport-2">ART Sport 2</channel>
+  <channel site="tvprofil.com" lang="sq" xmltv_id="ARTSport3.al@SD" site_id="al/programacioni#art-sport-3">ART Sport 3</channel>
+  <channel site="tvprofil.com" lang="sq" xmltv_id="RTSHSport.al@SD" site_id="al/programacioni#rtsh-sport">RTSH Sport</channel>
+  <channel site="tvprofil.com" lang="sq" xmltv_id="TringSportNews.al@SD" site_id="al/programacioni#sport-news-hd">Tring Sport News</channel>
+  <channel site="programme-tv.net" lang="fr" xmltv_id="RMCSport2.fr@SD" site_id="rmc-sport-2-453">RMC Sport 2</channel>
+</channels>
