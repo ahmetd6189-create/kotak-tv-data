@@ -6,7 +6,7 @@
 // her ülkenin kanalı kendi ülkesinin akışını alır (Sırp Eurosport, Fransız beIN…), ülkeler birbirine karışmaz.
 // Anahtar, hesap ya da kullanıcı bilgisi YOKTUR.
 const {gzipSync,gunzipSync}=require('node:zlib');const fs=require('node:fs');const path=require('node:path');const https=require('node:https');
-const {fold,aliasKey,decode,xmltvTime}=require('./build-rehber.cjs');
+const {fold,aliasKey,decode,xmltvTime}=require('./build-rehber.cjs');const {fixZones,zoneOf}=require('./lib/saat.cjs');
 const OUT=path.join(__dirname,'cikti');const H=3600000;
 /**
  * epgshare01 dosyası → sağlayıcının kullandığı ülke önekleri [, seçenek]. DE: Alman kanalları sağlayıcıda çoğu zaman öneksiz de yazılır.
@@ -59,7 +59,7 @@ function sportChannels(xml,prefixes,from,until,skipKeys,opts={}){
   const all=namesFor(id,names,prefixes,opts.clean).filter(n=>!skipKeys.has(aliasKey(n)));if(!all.length)continue;out.set(id,{id,names:all,programmes:[]});}
  for(const m of xml.matchAll(/<programme\b([^>]*)>([\s\S]*?)<\/programme>/g)){
   const a=m[1];const ch=decode((/channel="([^"]+)"/.exec(a)||[])[1]);const c=out.get(ch);if(!c)continue;
-  const start=t14((/start="([^"]+)"/.exec(a)||[])[1]),end=t14((/stop="([^"]+)"/.exec(a)||[])[1]);if(!(end>start)||end<from||start>until)continue;
+  const at=(/start="([^"]+)"/.exec(a)||[])[1];const start=t14(at),end=t14((/stop="([^"]+)"/.exec(a)||[])[1]);if(!(end>start)||end<from||start>until)continue;if(c.tz===undefined)c.tz=zoneOf(at);
   const title=decode((/<title[^>]*>([\s\S]*?)<\/title>/.exec(m[2])||[])[1]);if(!title||PLACEHOLDER.test(title.trim()))continue;
   const desc=decode((/<desc[^>]*>([\s\S]*?)<\/desc>/.exec(m[2])||[])[1]).slice(0,160);
   c.programmes.push({start,end,title,info:desc,airing:null});}
@@ -71,6 +71,14 @@ function sportChannels(xml,prefixes,from,until,skipKeys,opts={}){
  * Toplayıcı çıktısında kanal kimliği xmltv_id (yoksa site_id) olabilir: ikisi de kabul edilir.
  */
 const EK_PREFIX={es:['ES'],sq:['AL'],fr:['FR'],en:['UK']};
+/** Saat dilimi sağlaması için ikinci kaynak (iptv-epg.org): 16.12.2026'da RS1 dosyasında "+0100" kanalların hepsi 1 saat geçti (lib/saat.cjs). */
+const SAGLAMA={RS1:'rs',HR1:'hr',RO1:'ro',GR1:'gr',BG1:'bg',FR1:'fr',ES1:'es',DE1:'de',NL1:'nl',UK1:'gb'};
+/** list: sportChannels çıktısı; refXml: ikinci kaynağın XMLTV'si. Hatalı saat dilimi öbeğini yerinde düzeltir, düzeltmeleri döndürür. */
+function checkZones(list,refXml,prefixes,from,until){
+ const strip=n=>aliasKey(n.replace(/^[A-Z]{2,3}\s+(?:-\s+)?/,''));const byKey=new Map();
+ for(const c of sportChannels(refXml,prefixes,from,until,new Set()))for(const n of c.names)if(!byKey.has(strip(n)))byKey.set(strip(n),c);
+ return fixZones(list,c=>c.names.map(n=>byKey.get(strip(n))).find(Boolean));
+}
 const escRe=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 function ekGroups(channelsXml){
  const groups=new Map();
@@ -81,9 +89,9 @@ function ekGroups(channelsXml){
  }
  return [...groups.values()].map(g=>({prefixes:g.prefixes,only:new RegExp(`^(?:${g.ids.map(escRe).join('|')})$`)}));
 }
-module.exports={namesFor,sportChannels,t14,SPORT,COUNTRIES,SK_CLEAN,PLACEHOLDER,ekGroups};
+module.exports={namesFor,sportChannels,t14,SPORT,COUNTRIES,SK_CLEAN,PLACEHOLDER,ekGroups,checkZones};
 
-function getBuf(url){return new Promise((res,rej)=>{const req=https.get(url,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0'},timeout:180000},r=>{if(r.statusCode!==200){r.resume();return rej(new Error('HTTP '+r.statusCode));}const c=[];r.on('data',x=>c.push(x));r.on('end',()=>res(Buffer.concat(c)));});req.on('error',rej);req.on('timeout',()=>req.destroy(new Error('zaman aşımı')));});}
+function getBuf(url,depth=0){return new Promise((res,rej)=>{const req=https.get(url,{headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0'},timeout:180000},r=>{if(r.statusCode>=300&&r.statusCode<400&&r.headers.location&&depth<4){r.resume();return res(getBuf(new URL(r.headers.location,url).href,depth+1));}if(r.statusCode!==200){r.resume();return rej(new Error('HTTP '+r.statusCode));}const c=[];r.on('data',x=>c.push(x));r.on('end',()=>res(Buffer.concat(c)));});req.on('error',rej);req.on('timeout',()=>req.destroy(new Error('zaman aşımı')));});}
 async function main(){
  const now=Date.now();const from=now-24*H,until=now+4*24*H;const status={v:1,built:now,countries:[]};
  // Türkiye resmî rehberindeki kanal anahtarları atlanır (öneksiz Alman adı Türk kanalının akışını ezmesin).
@@ -91,9 +99,10 @@ async function main(){
  const channels=[];const seen=new Set();
  for(const [file,prefixes,opts] of COUNTRIES){
   try{const xml=gunzipSync(await getBuf(`https://epgshare01.online/epgshare01/epg_ripper_${file}.xml.gz`)).toString('utf8');
-   const list=sportChannels(xml,prefixes,from,until,skip,opts);let added=0;
+   const list=sportChannels(xml,prefixes,from,until,skip,opts);let added=0;let saat=[];
+   if(SAGLAMA[file]&&!opts?.only)try{const b=await getBuf(`https://iptv-epg.org/files/epg-${SAGLAMA[file]}.xml.gz`);saat=checkZones(list,gunzipSync(b).toString('utf8').replace(/(<display-name[^>]*>)[A-Z]{2} - /g,'$1'),[''],from,until);if(saat.length)console.log(file,'saat dilimi düzeltildi',JSON.stringify(saat));}catch(e){console.log(file,'saat sağlaması yapılamadı',e.message);}
    for(const c of list){const names=c.names.filter(n=>!seen.has(aliasKey(n)));if(!names.length)continue;for(const n of names)seen.add(aliasKey(n));channels.push({...c,id:`dunya.${file.toLowerCase()}.${aliasKey(c.names[0])}`,names});added++;}
-   status.countries.push({file,channels:added,programmes:list.reduce((n,c)=>n+c.programmes.length,0)});}
+   status.countries.push({file,channels:added,programmes:list.reduce((n,c)=>n+c.programmes.length,0),...(saat.length?{saatDuzeltme:saat}:{})});}
   catch(e){status.countries.push({file,error:String(e.message||e).slice(0,120)});console.log(file,'HATA',e.message);}
  }
  // EK kanallar (iptv-org/epg çıktısı): ülke dosyalarından SONRA, aynı ad zaten varsa ülke dosyasınınki kalır.

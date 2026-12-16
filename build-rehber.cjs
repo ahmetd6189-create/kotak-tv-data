@@ -1,10 +1,10 @@
 // Kotak TV RESMÎ yayın akışı. Yayıncıların kendi yayınladığı akışları (Digiturk: beIN kanalları ve ulusal kanallar;
-// D-Smart: Spor Smart, Sinema TV ve diğerleri; TV+: S Sport, S Sport 2, tabii spor; Tivibu: Tivibu Spor kanalları) okur,
+// D-Smart: Spor Smart, Sinema TV ve diğerleri; TV+: S Sport, S Sport 2, tabii spor; beIN'in kendi sitesi; Türksat Kablo; Tivibu) okur,
 // tek bir XMLTV dosyasına (rehber-tr.xml.gz) çevirir.
 // Neden: ücretsiz hazır rehberlerde gece saatleri eksik, aynı kanalın boş kopyaları ve "No Data" dolguları var; sağlayıcıların
 // kendi rehberi de çoğu zaman yanlış kanala bağlı. Yayıncının kendi akışı, ekranda oynayanın birebir kendisidir (CANLI / BANT dahil).
 // Anahtar, şifre, kullanıcı ya da IPTV sağlayıcı verisi YOKTUR. Yalnız program adı, saati ve canlı/bant bilgisi alınır.
-const {gzipSync,gunzipSync}=require('node:zlib');const fs=require('node:fs');const path=require('node:path');const https=require('node:https');
+const {gzipSync,gunzipSync}=require('node:zlib');const fs=require('node:fs');const path=require('node:path');const https=require('node:https');const tls=require('node:tls');
 const OUT=path.join(__dirname,'cikti');
 const TR=3*3600000,DAY=86400000,MIN=60000;
 const DAYS_AHEAD=4;      // bugün + 3 gün (kullanıcı 4.12.2026: "4 günlük çek")
@@ -178,10 +178,10 @@ const airingOf=s=>{const f=fold(s);return /(^|[^a-z])canli([^a-z]|$)/.test(f)?'l
  * Yalnız başlangıç saati veren listeler (ATV, Kanal D, Kanal 7, Beyaz TV, Hürriyet): bitiş = bir sonraki programın başı. Sonraki
  * program 8 saatten uzaktaysa (liste sonu / yayın arası) bitiş başlangıç + 60 dk sayılır; birleştirmede bir sonraki programda kırpılır.
  */
-function chain(list,lastMin=60){
+function chain(list,lastMin=60,maxH=8){
  // Aynı saatte iki satır (Hürriyet tv2 her programı iki kez yazıyor): ilki kalır; yoksa ilk kopya 60 dk'lık yedek süre alıp boşluk açıyordu.
  const seen=new Set();const s=list.filter(p=>p&&p.title&&Number.isFinite(p.start)).sort((a,b)=>a.start-b.start).filter(p=>!seen.has(p.start)&&seen.add(p.start));
- return s.map((p,i)=>{const next=s[i+1];const end=next&&next.start>p.start&&next.start-p.start<=8*3600000?next.start:p.start+lastMin*MIN;
+ return s.map((p,i)=>{const next=s[i+1];const end=next&&next.start>p.start&&next.start-p.start<=maxH*3600000?next.start:p.start+lastMin*MIN;
   return {start:p.start,end,title:p.title,info:p.info||'',airing:p.airing||null};}).filter(p=>p.end>p.start);
 }
 /**
@@ -273,6 +273,60 @@ function parseHurriyet(html){
   out.push({start:dayOf(+d[1],+d[2],+d[3])+((+t[1])*60+(+t[2]))*MIN,title,info:text((/flow-card_desc">([\s\S]*?)<\/div>/.exec(li)||[])[1]).slice(0,200),airing:null});}
  return out;
 }
+/**
+ * beIN SPORTS'un kendi sitesi (beinsports.com.tr/yayin-akisi/<kanal>/<gün>, 16.12.2026): beIN SPORTS 1–4 ve HABER'in bu haftası, TR saatiyle.
+ * Neden: GitHub görevinde Digiturk 403 verdiği için beIN kanallarında yalnız Spor Ekranı'nın maç saatleri vardı; günün kalanı boştu.
+ * Yalnız başlangıç saati var ve gece (~00:00–07:00) listelenmez: arası 4 saatten uzunsa program sonrakine kadar UZATILMAZ.
+ */
+const BEIN=[['beIN SPORTS 1','beinsports'],['beIN SPORTS 2','beinsports-2'],['beIN SPORTS 3','beinsports-3'],['beIN SPORTS 4','beinsports-4'],['beIN SPORTS HABER','bein-sports-haber']];
+const WEEKDAYS=['pazar','pazartesi','sali','carsamba','persembe','cuma','cumartesi'];
+function parseBein(html){
+ const m=/"listTvGuides":(\[[\s\S]*?\])/.exec(String(html));if(!m)return [];let list;try{list=JSON.parse(m[1]);}catch{return [];}
+ const out=[];for(const x of list){const d=/^(\d\d)\/(\d\d)\/(\d{4})/.exec(x.event_date||''),t=/^(\d\d):(\d\d)/.exec(x.event_time||'');const title=decode(x.name);if(!d||!t||!title)continue;
+  out.push({start:dayOf(+d[3],+d[1],+d[2])+((+t[1])*60+(+t[2]))*MIN,title,info:'',airing:airingOf(title)});}
+ return out;
+}
+/** beIN günleri → programlar: maç 120 dk, diğerleri 60 dk yedek süre (yalnız sonraki program yoksa / çok uzaksa). */
+const beinProgrammes=list=>chain(list,60,4).map(p=>isPair(p.title)&&p.end-p.start===60*MIN&&!list.some(x=>x.start===p.end)?{...p,end:p.start+120*MIN}:p);
+/** "A - B" biçimindeki karşılaşma adı. */
+const isPair=t=>/^\S.{1,40}\s[-–]\s\S.{1,40}$/.test(String(t))&&!/ozet|mac (?:onu|sonu)|haftan/.test(fold(t));
+const teamWords=s=>fold(s).replace(/[^a-z0-9 ]+/g,' ').split(/\s+/).filter(w=>w.length>=3&&!/^(?:the|united|city|real|sporting|spor|kulubu|club)$/.test(w));
+const sameSide=(a,b)=>{const A=teamWords(a),B=teamWords(b);return A.some(x=>B.some(y=>x===y||(Math.min(x.length,y.length)>=4&&(x.startsWith(y)||y.startsWith(x)))));};
+/**
+ * beIN sitesi canlı / bant bilgisi vermez; uygulama ise işaretsiz maçı "bugünün maçı" sanabilir. Spor Ekranı Türkiye'deki CANLI yayınların
+ * listesidir: aynı maç ±30 dk içinde oradaysa CANLI (en az bir takım aynı kanalda, ya da iki takım herhangi bir kanalda).
+ * BANT: (1) aynı karşılaşma beIN kanallarında daha önce de yayınlanmış (history: bu haftanın bütün günleri), (2) 50 dakikadan kısa,
+ * ya da (3) BUGÜN / YARIN ve Spor Ekranı o günü verdiği hâlde yok. İlerideki günlerde Spor Ekranı eksik olabilir (16.12.2026: cumartesi
+ * 18:00 "Man City - Hull City" henüz yoktu): orada işaret konmaz, bilinmeyen yanlış yazılmaz.
+ */
+function markLive(channels,events,now=Date.now(),history=[]){
+ const pairKey=t=>aliasKey(t);const first=new Map();for(const p of [...history,...channels.flatMap(c=>c.programmes)])if(isPair(p.title)){const k=pairKey(p.title);if(!(first.get(k)<=p.start))first.set(k,p.start);}
+ const near=trDayStart(now,2);
+ const days=new Set(events.flatMap(e=>e.programmes.map(p=>trDayStart(p.start))));
+ for(const c of channels)for(const p of c.programmes){if(p.airing||!isPair(p.title))continue;const [a,b]=p.title.split(/\s[-–]\s/);
+  const live=events.some(e=>{const own=aliasKey(e.name)===aliasKey(c.name);return e.programmes.some(x=>{if(Math.abs(x.start-p.start)>30*MIN)return false;const [u,v]=x.title.split(/\s[-–]\s/);if(!v)return false;
+   const n=(sameSide(a,u)||sameSide(a,v)?1:0)+(sameSide(b,v)||sameSide(b,u)?1:0);return n===2||(own&&n===1);});});
+  p.airing=live?'live':first.get(pairKey(p.title))<p.start-2.5*3600000||p.end-p.start<50*MIN||(p.start<near&&days.has(trDayStart(p.start)))?'replay':null;}
+ return channels;
+}
+/**
+ * Türksat Kablo TV (turksatkablo.com.tr/userUpload/EPG/<gün>.json, 16.12.2026): ~130 kanal, bugün + 2 gün, TR saatiyle. Dosya adı yalnız
+ * AYIN GÜNÜDÜR: henüz yazılmamış günlerde geçen ayın dosyası durur; bu yüzden dosyanın değişme tarihi denetlenir (kabloFresh).
+ * "-" adlı satırlar gece yarısı dolgusudur (önceki günün programının devamı).
+ */
+function parseKablo(json,dayStart){
+ const out=[];for(const c of (json&&json.k)||[]){const name=decode(c.n);
+  // Kablo listesinde iki Al Jazeera'nın adı birbirine karışmış (Arapça yazan İngilizce yayını veriyor): diğer kaynaklarda doğrusu var.
+  if(!name||/^(?:kablo info|al jazeera)/i.test(name))continue;const rows=[];
+  for(const p of c.p||[]){const s=/^(\d{1,2}):(\d{2})/.exec(p.c||''),e=/^(\d{1,2}):(\d{2})/.exec(p.d||'');if(s&&e)rows.push({h:+s[1],m:+s[2],dur:(((+e[1])*60+(+e[2])-(+s[1])*60-(+s[2]))+1440)%1440,title:decode(p.b)});}
+  const mins=dayMinutes(rows.map(x=>[x.h,x.m]));
+  const programmes=rows.map((x,i)=>({start:dayStart+mins[i]*MIN,end:dayStart+(mins[i]+x.dur)*MIN,title:x.title,info:'',airing:airingOf(x.title)})).filter(p=>p.end>p.start&&/[\p{L}\p{N}]/u.test(p.title));
+  if(programmes.length)out.push({name,programmes});}
+ return out;
+}
+/** Tivibu kanal türü sayfaları (tivibu.com.tr/canli-tv/<tür>). */
+const TIVIBU=['ulusal','haber','spor','sinema','dizi','cocuk','belgesel','yasam-stil','muzik','global','diger'];
+const kabloFresh=(lastModified,dayStart)=>{const t=Date.parse(lastModified||'');return Number.isFinite(t)&&t>dayStart-5*DAY&&t<dayStart+2*DAY;};
 /** Hürriyet kanal sayfaları → bizim kanal adlarımız (ilk kaynağın adıyla: kanal kimliği "res.…" değişmesin). */
 const HURRIYET=[['94/0/kanal-d','KANAL D'],['20/1/cnn-turk','CNN TURK'],['90/2/star-tv','Star'],['92/3/show-tv','Show TV'],['83/4/atv','ATV'],['15/5/trt-1','TRT 1'],
  ['87/6/now','NOW'],['24/7/tv8','TV8'],['30/8/360','360'],['295/9/bloomberg-ht','BLOOMBERG HT'],['365/10/a-haber','A Haber'],['95/11/kanal-7','Kanal 7'],['105/12/24-tv','24 TV'],
@@ -328,8 +382,11 @@ const isFiller=(p,names)=>{const k=aliasKey(p.title);return names.some(n=>aliasK
  */
 function overlayEvents(merged,eventChannels){
  let placed=0;const byKey=new Map();for(const c of merged)for(const n of c.names)byKey.set(aliasKey(n),c);
- for(const ev of eventChannels){const keys=[ev.name,...(ALIASES[ev.name]||[])].map(aliasKey);const c=keys.map(k=>byKey.get(k)).find(Boolean);if(!c||c.source==='sporekrani')continue;
-  for(const e of ev.programmes){const i=c.programmes.findIndex(p=>p.start<=e.start&&e.start<p.end);if(i<0||!isFiller(c.programmes[i],c.names))continue;
+ for(const ev of eventChannels){const keys=[ev.name,...aliasesOf(ev.name)].map(aliasKey);const c=keys.map(k=>byKey.get(k)).find(Boolean);if(!c||c.source==='sporekrani')continue;
+  for(const e of ev.programmes){const i=c.programmes.findIndex(p=>p.start<=e.start&&e.start<p.end);
+   // Yayıncının listesi o saatte BOŞSA etkinlik boşluğa konur (beIN sitesi ilerideki günleri eksik verebiliyor).
+   if(i<0){const next=c.programmes.find(p=>p.start>e.start);const end=next?Math.min(e.end,next.start):e.end;if(end-e.start<30*MIN)continue;c.programmes.push({...e,end,airing:'live'});c.programmes.sort((a,b)=>a.start-b.start);placed++;continue;}
+   if(!isFiller(c.programmes[i],c.names))continue;
    const f=c.programmes[i];const end=Math.min(e.end,f.end);const parts=[];if(e.start>f.start)parts.push({...f,end:e.start});parts.push({...e,end});if(end<f.end)parts.push({...f,start:end});
    c.programmes.splice(i,1,...parts);placed++;}}
  return placed;
@@ -366,6 +423,17 @@ const ALIASES={
  // teve2'nin yeni adı tv2 (5.12.2026 doğrulandı: TV+ "TV2" ile D-Smart "teve2" aynı programları aynı saatte veriyor; teve2.com.tr
  // tv2.com.tr'ye yönleniyor). İki ayrı satır kalınca boşluklar birbirinden doldurulamıyordu.
  'teve2':['TV2','Teve 2','TV 2'],'TV2':['teve2','Teve 2'],
+ // 16.12.2026: aynı akışı veren kopya adlar (bugünkü programları tek tek karşılaştırıldı; %80–100 aynı). "X" / "X TV" kuralı mergeSources'ta.
+ '24':['24 TV'],'SÖZCÜ TV':['SZC','SZC TV'],'SZC':['SÖZCÜ TV','SZC TV'],'BENGÜTÜRK':['Bengü Türk TV','Bengü Türk'],'Discovery ID':['ID','ID Investigation Discovery'],'ID':['Discovery ID','ID Investigation Discovery'],
+ 'Discovery':['DISCOVERY CHANNEL'],'DISCOVERY CHANNEL':['Discovery'],'Da Vinci':['Da Vinci Learning','Da Vinci Kids'],'Da Vinci Learning':['Da Vinci','Da Vinci Kids'],
+ 'SİNEMA AİLE':['Sinema TV Aile'],'SİNEMA AİLE 2':['Sinema TV Aile 2'],'SİNEMA AKSİYON':['Sinema TV Aksiyon'],'SİNEMA AKSİYON 2':['Sinema TV Aksiyon 2'],'SİNEMA 2':['Sinema TV 2'],'SİNEMA 1001':['Sinema TV 1001'],'SİNEMA 1002':['Sinema TV 1002'],
+ 'SİNEMA KOMEDİ':['Sinema TV Komedi','Sinema TV Comedy'],'SİNEMA KOMEDİ 2':['Sinema TV Komedi 2','Sinema TV Comedy 2'],'SİNEMA YERLİ':['Sinema TV Yerli'],'SİNEMA YERLİ 2':['Sinema TV Yerli 2'],
+ 'Sinema TV Aile':['Sinema Aile'],'Sinema TV Aile 2':['Sinema Aile 2'],'Sinema TV Aksiyon':['Sinema Aksiyon'],'Sinema TV Aksiyon 2':['Sinema Aksiyon 2'],'Sinema TV 2':['Sinema 2'],'Sinema TV 1001':['Sinema 1001'],'Sinema TV 1002':['Sinema 1002'],'Sinema TV Comedy':['Sinema Komedi','Sinema TV Komedi'],'Sinema TV Comedy 2':['Sinema Komedi 2','Sinema TV Komedi 2'],
+ 'Nhk World':['NHK World English','NHK World-Japan'],'NHK World English':['NHK World','NHK World-Japan'],'NHK WORLD-JAPAN':['NHK World','NHK World English'],'France 24 (İngilizce)':['France 24 English'],'France 24 (Fransızca)':['France 24'],'FRANCE 24 ENGLISH':['France 24 (İngilizce)'],
+ 'Dw Tv (İngilizce)':['Deutsche Welle English','DW English'],'DEUTSCHE WELLE ENGLISH':['DW English'],'DEUTSCHE WELLE':['DW'],'BBC News':['BBC World News'],'BBC WORLD NEWS':['BBC News'],'Tv 5 Monde Europe':['TV5 Monde'],'TV5 MONDE':['TV5 Monde Europe'],
+ 'TH Türk Haber':['Türkhaber','Türk Haber'],'TURKHABER':['TH Türk Haber','Türk Haber'],'TÜRKHABER TV':['TH Türk Haber','Türk Haber'],'Ulusal 1':['Ulusal Kanal','Ulusal TV'],'ULUSAL KANAL':['Ulusal 1','Ulusal TV'],'ULUSAL TV':['Ulusal 1','Ulusal Kanal'],
+ 'TRT EBA HD':['TRT EBA TV'],'Moonbug':['Moonbug Kids'],'Moonbug Kids':['Moonbug'],'MOONBUG KIDS TV':['Moonbug Kids','Moonbug'],'Bursa, TVON6':['ON6','TVON6'],'ON6':['TVON6'],'FILMSCREEN INTERNATIONAL':['FilmScreen'],'FilmScreen':['FilmScreen International'],
+ 'AL QURAN AL KAREEM':['Saudi Quran'],'SAUDI QURAN':['Al Quran Al Kareem'],'AL SUNNAH':['Al Sunnah Al Nabawiyah','Al Sunnah Al Nabawiya'],'Al Sunnah Al Nabawiya':['Al Sunnah','Al Sunnah Al Nabawiyah'],'Al Sunnah Al Nabawiyah':['Al Sunnah','Al Sunnah Al Nabawiya'],'Docu Screen':['DocuScreen'],'TYT TÜRK':['TYT Türk TV'],
 };
 /**
  * BOŞLUK DOLDURMA (4.12.2026): bir kanal asıl kaynağında (ilk gelen) var ama bazı saatleri boşsa, o boşlukta BAŞLAYAN program
@@ -374,7 +442,10 @@ const ALIASES={
  * dokunulmaz; 10 dk'dan kısa yuvarlama boşlukları doldurulmaz; boşluk öncesindeki programın devamı (aynı ad) eklenmez. Fazla uzun
  * gelen satır, birleştirmenin sonunda bir sonraki programın başında kırpılır. Spor Ekranı (yalnız etkinlik saati) dolgu yapmaz.
  */
-const FILL_SOURCES=new Set(['kanal','digiturk','dsmart','hurriyet','tvplus','tivibu']);
+const ALIAS_INDEX=new Map();for(const [k,v] of Object.entries(ALIASES)){const a=aliasKey(k);ALIAS_INDEX.set(a,[...(ALIAS_INDEX.get(a)||[]),...v]);}
+/** Kanalın bilinen diğer adları (büyük/küçük harften ve yazımdan bağımsız). */
+const aliasesOf=name=>ALIASES[name]||ALIAS_INDEX.get(aliasKey(name))||[];
+const FILL_SOURCES=new Set(['kanal','digiturk','bein','dsmart','hurriyet','tvplus','kablo','tivibu']);
 const GAP_MIN=10*MIN;
 function fillGaps(programmes,candidates){
  const base=programmes.filter(p=>p.end>p.start).sort((a,b)=>a.start-b.start);let added=0;
@@ -390,15 +461,18 @@ function fillGaps(programmes,candidates){
 }
 /**
  * Kaynak önceliğiyle birleştirir: aynı kanal (aynı anahtar) ilk gelen kaynaktan alınır; adlar ve takma adlar birikir.
- * Öncelik (main'deki sıra): kanalın kendi sitesi > Digiturk > D-Smart > Hürriyet > TV+ > Tivibu. Asıl kaynaktaki GENEL adlar
+ * Öncelik (main'deki sıra): kanalın kendi sitesi > Digiturk > beIN sitesi > D-Smart > Hürriyet > TV+ > Türksat Kablo > Tivibu. Asıl kaynaktaki GENEL adlar
  * ("Dizi") diğer kaynaklardaki aynı saatli gerçek adla değişir; boşluklar diğer kaynaklardan dolar; aynı program tek satır kalır.
  */
 function mergeSources(sources){
  const byKey=new Map();
  for(const {source,channels:list} of sources)for(const raw of list){
   const ch={...raw,programmes:(raw.programmes||[]).map(tidy)};
-  const names=[ch.name,...(ALIASES[ch.name]||[])];const keys=[...new Set(names.map(aliasKey).filter(k=>k.length>=2))];if(!keys.length)continue;
-  const hit=keys.map(k=>byKey.get(k)).find(Boolean);
+  const names=[ch.name,...aliasesOf(ch.name)];const keys=[...new Set(names.map(aliasKey).filter(k=>k.length>=2))];if(!keys.length)continue;
+  let hit=keys.map(k=>byKey.get(k)).find(Boolean);
+  // "Show" / "SHOW TV", "Akit" / "AKİT TV", "KRT" / "KRT TV": sondaki "TV" kanalı değiştirmez. Yalnız başka KAYNAKTAN gelen satır böyle bağlanır
+  // (aynı kaynak ikisini ayrı yazıyorsa gerçekten ayrı kanallardır).
+  if(!hit){const t=keys[0].endsWith('tv')?keys[0].slice(0,-2):keys[0]+'tv';const h=t.length>=3&&byKey.get(t);if(h&&h.source!==source)hit=h;}
   if(hit){if(hit.source===source){for(const p of ch.programmes)hit.programmes.push(p);}
    else if(FILL_SOURCES.has(source)&&FILL_SOURCES.has(hit.source))for(const p of ch.programmes)hit.fill.push(p);
    for(const n of names)if(!hit.names.some(x=>aliasKey(x)===aliasKey(n)))hit.names.push(n);for(const k of keys)if(!byKey.has(k))byKey.set(k,hit);continue;}
@@ -454,16 +528,18 @@ function withPrevious(merged,prevXml,now,from,until){
  merged.sort((a,b)=>a.id<b.id?-1:1);return {kept,revived};
 }
 module.exports={fold,aliasKey,decode,trDayStart,xmltvTime,digiturkProgramme,parseDigiturk,parseDsmart,parseTvplus,tvplusSlugs,parseTivibu,parseSporekrani,overlayEvents,markEventOnly,mergeSources,fillGaps,toXmltv,previousProgrammes,previousChannels,withPrevious,ALIASES,
- chain,parseStar,parseAtv,parseKanalD,parseKanal7,parseBeyaz,parseTrt1,parseHurriyet,HURRIYET,isGeneric,tidy,refineGeneric,alignOffset,calmCaps,DAYS_AHEAD};
+ chain,parseBein,beinProgrammes,markLive,parseKablo,kabloFresh,TIVIBU,parseStar,parseAtv,parseKanalD,parseKanal7,parseBeyaz,parseTrt1,parseHurriyet,HURRIYET,isGeneric,tidy,refineGeneric,alignOffset,calmCaps,DAYS_AHEAD};
 
 // ---------------------------------------------------------------- çalıştırma
-function get(url,headers={},depth=0){return new Promise((res,rej)=>{const req=https.get(url,{headers:{'User-Agent':UA,'Accept-Language':'tr-TR,tr;q=0.9',...headers},timeout:60000},r=>{
- if(r.statusCode>=300&&r.statusCode<400&&r.headers.location&&depth<4){r.resume();return res(get(new URL(r.headers.location,url).href,headers,depth+1));}
- if(r.statusCode!==200){r.resume();return rej(new Error('HTTP '+r.statusCode));}
+function get(url,headers={},depth=0,opts={}){return new Promise((res,rej)=>{const req=https.get(url,{headers:{'User-Agent':UA,'Accept-Language':'tr-TR,tr;q=0.9',...headers},timeout:60000,...(opts.ca?{ca:opts.ca}:{})},r=>{
+ if(r.statusCode>=300&&r.statusCode<400&&r.headers.location&&depth<4){r.resume();return res(get(new URL(r.headers.location,url).href,headers,depth+1,opts));}
+ if(r.statusCode!==200){r.resume();return rej(new Error('HTTP '+r.statusCode));}if(opts.headers)opts.headers(r.headers);
  const chunks=[];r.on('data',c=>chunks.push(c));r.on('end',()=>res(Buffer.concat(chunks).toString('utf8')));});req.on('error',rej);req.on('timeout',()=>req.destroy(new Error('zaman aşımı')));});}
 const retry=async(fn,n=3)=>{let last;for(let i=0;i<n;i++){try{return await fn();}catch(e){last=e;await new Promise(r=>setTimeout(r,3000*(i+1)));}}throw last;};
 const mdY=ms=>{const d=new Date(ms+TR);const p=n=>String(n).padStart(2,'0');return `${p(d.getUTCMonth()+1)}/${p(d.getUTCDate())}/${d.getUTCFullYear()}`;};
 const ymd=ms=>new Date(ms+TR).toISOString().slice(0,10);
+/** REHBER_KAPALI=digiturk,dsmart: deneme için kaynağı okunamıyor sayar (GitHub'daki 403 durumunu yerelde görmek için). */
+const KAPALI=(process.env.REHBER_KAPALI||'').split(',').filter(Boolean);
 async function main(){
  const now=Date.now();const status={v:1,built:now,sources:[]};const sources=[];
  const window0=trDayStart(now)-KEEP_BACK,window1=trDayStart(now)+DAYS_AHEAD*DAY;const inWindow=list=>list.filter(p=>p.start>=window0&&p.start<window1);
@@ -484,14 +560,22 @@ async function main(){
  // 1) Digiturk (beIN kanalları, ulusal kanallar, haber, çocuk, belgesel)
  {const channels=[];let err='';let days=0;
   for(let i=0;i<DAYS_AHEAD;i++){const day=trDayStart(now,i);
-   try{const html=await retry(()=>get('https://www.digiturk.com.tr/Ajax/GetTvGuideFromDigiturk?Day='+encodeURIComponent(mdY(day)),{'X-Requested-With':'XMLHttpRequest','Referer':'https://www.digiturk.com.tr/yayin-akisi'}));
+   try{if(KAPALI.includes('digiturk'))throw new Error('deneme: kapalı');const html=await retry(()=>get('https://www.digiturk.com.tr/Ajax/GetTvGuideFromDigiturk?Day='+encodeURIComponent(mdY(day)),{'X-Requested-With':'XMLHttpRequest','Referer':'https://www.digiturk.com.tr/yayin-akisi'}));
     const parsed=parseDigiturk(html,day);if(!parsed.length)throw new Error('sayfa okundu ama kanal bulunamadı (sayfa yapısı değişmiş olabilir)');channels.push(...parsed);days++;}
    catch(e){err=String(e.message||e).slice(0,120);console.log('Digiturk',ymd(day),'HATA',err);}}
   sources.push({source:'digiturk',channels});status.sources.push({name:'digiturk',days,channels:new Set(channels.map(c=>c.name)).size,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
+ // 1b) beIN SPORTS'un kendi sitesi (Digiturk okunamadığında beIN 1–4 ve HABER'in tam günü). Canlı / bant işareti Spor Ekranı'ndan sonra konur.
+ const bein=[];const beinHafta=[];
+ {let err='';for(const [name,slug] of BEIN){const all=[];
+   // Haftanın bütün günleri: geçen günler yalnız "bu maç daha önce yayınlandı mı" (BANT) bilgisi için okunur.
+   for(const gun of WEEKDAYS){try{all.push(...parseBein(await retry(()=>get(`https://beinsports.com.tr/yayin-akisi/${slug}/${gun}`),2)));}catch(e){err=String(e.message||e).slice(0,120);console.log('beIN sitesi',slug,gun,'HATA',err);}await sleep(400);}
+   beinHafta.push(...all);const list=inWindow(beinProgrammes(all));if(list.length)bein.push({name,programmes:list});}
+  if(!bein.length&&!err)err='program bulunamadı (sayfa yapısı değişmiş olabilir)';
+  sources.push({source:'bein',channels:bein});status.sources.push({name:'bein',days:bein.length?DAYS_AHEAD:0,channels:bein.length,programmes:bein.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
  // 2) D-Smart (Spor Smart, Sinema TV, Eurosport ve Digiturk'te olmayan diğer kanallar)
  {const channels=[];let err='';let days=0;
   for(let i=0;i<DAYS_AHEAD;i++){const day=trDayStart(now,i);
-   try{const text=await retry(()=>get(`https://www.dsmart.com.tr/api/v1/public/epg/schedules?page=1&limit=500&day=${ymd(day)}`));
+   try{if(KAPALI.includes('dsmart'))throw new Error('deneme: kapalı');const text=await retry(()=>get(`https://www.dsmart.com.tr/api/v1/public/epg/schedules?page=1&limit=500&day=${ymd(day)}`));
     const parsed=parseDsmart(JSON.parse(text),day);if(!parsed.length)throw new Error('veri okundu ama kanal bulunamadı');channels.push(...parsed);days++;}
    catch(e){err=String(e.message||e).slice(0,120);console.log('D-Smart',ymd(day),'HATA',err);}}
   sources.push({source:'dsmart',channels});status.sources.push({name:'dsmart',days,channels:new Set(channels.map(c=>c.name)).size,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
@@ -513,12 +597,24 @@ async function main(){
     await new Promise(r=>setTimeout(r,400));}}
   catch(e){err=String(e.message||e).slice(0,120);console.log('TV+ HATA',err);}
   sources.push({source:'tvplus',channels});status.sources.push({name:'tvplus',days:ok?1:0,channels:channels.length,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
- // 4) Tivibu (Türk Telekom): Tivibu Spor, Tivibu Spor 1–4 ve sayfadaki diğer spor kanalları — yalnız bugünün akışı
- {let channels=[];let err='';
-  try{channels=parseTivibu(await retry(()=>get('https://www.tivibu.com.tr/canli-tv/spor')),trDayStart(now),Date.now());if(!channels.length)throw new Error('sayfa okundu ama program bulunamadı (sayfa yapısı değişmiş olabilir)');}
-  catch(e){err=String(e.message||e).slice(0,120);console.log('Tivibu HATA',err);}
+ // 4) Türksat Kablo: bugün + 2 gün. Sunucu ara sertifikasını göndermiyor; sertifika/turksat-ara.pem (herkese açık GlobalSign ara
+ //    sertifikası) yalnız bu adres için eklenir, doğrulama AÇIK kalır.
+ {const channels=[];let err='';let ok=0;const ca=[...tls.rootCertificates,fs.readFileSync(path.join(__dirname,'sertifika','turksat-ara.pem'),'utf8')];
+  for(const d of days.slice(0,3)){const dd=String(new Date(d+TR).getUTCDate()).padStart(2,'0');
+   try{let lm='';const body=await retry(()=>get(`https://www.turksatkablo.com.tr/userUpload/EPG/${dd}.json`,{},0,{ca,headers:h=>{lm=h['last-modified'];}}),2);
+    if(!kabloFresh(lm,d)){console.log('Türksat Kablo',ymd(d),'dosyası henüz yenilenmemiş, alınmadı:',lm);continue;}
+    const parsed=parseKablo(JSON.parse(body.replace(/^\uFEFF/,'')),d);if(!parsed.length)throw new Error('veri okundu ama kanal bulunamadı');channels.push(...parsed);ok++;}
+   catch(e){err=String(e.message||e).slice(0,120);console.log('Türksat Kablo',ymd(d),'HATA',err);}
+   await sleep(400);}
+  sources.push({source:'kablo',channels});status.sources.push({name:'kablo',days:ok,channels:new Set(channels.map(c=>c.name)).size,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
+ // 5) Tivibu (Türk Telekom): bütün kanal türleri (ulusal, haber, spor, sinema…) — yalnız bugünün akışı
+ {const channels=[];const seen=new Set();let err='';
+  for(const tur of TIVIBU){try{const list=parseTivibu(await retry(()=>get('https://www.tivibu.com.tr/canli-tv/'+tur),2),trDayStart(now),Date.now());if(!list.length)console.log('Tivibu',tur,'program yok');
+    for(const c of list)if(!seen.has(aliasKey(c.name))){seen.add(aliasKey(c.name));channels.push(c);}}
+   catch(e){err=String(e.message||e).slice(0,120);console.log('Tivibu',tur,'HATA',err);}await sleep(400);}
+  if(!channels.length&&!err)err='sayfa okundu ama program bulunamadı (sayfa yapısı değişmiş olabilir)';
   sources.push({source:'tivibu',channels});status.sources.push({name:'tivibu',days:channels.length?1:0,channels:channels.length,programmes:channels.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
- // 5) Spor Ekranı: etkinlik → kanal listesi (yalnız yayıncı akışı olmayan kanallar + dolgu satırlarının yerine). En düşük öncelik.
+ // 6) Spor Ekranı: etkinlik → kanal listesi (yalnız yayıncı akışı olmayan kanallar + dolgu satırlarının yerine). En düşük öncelik.
  const events=[];
  {let err='';let days=0;
   for(let i=0;i<DAYS_AHEAD;i++){const day=trDayStart(now,i);
@@ -528,6 +624,7 @@ async function main(){
    await new Promise(r=>setTimeout(r,600));}
   sources.push({source:'sporekrani',channels:events});status.sources.push({name:'sporekrani',days,channels:events.length,programmes:events.reduce((n,c)=>n+c.programmes.length,0),...(err?{error:err}:{})});}
  if(!status.sources.some(s=>s.days>0)){console.log('Hiçbir kaynak okunamadı; önceki dosya korunuyor.');process.exitCode=2;return;}
+ markLive(bein,events,now,beinHafta);
  const merged=mergeSources(sources);status.gapFilled=merged.reduce((n,c)=>n+(c.filled||0),0);status.genericRefined=merged.reduce((n,c)=>n+(c.refined||0),0);
  const shifted=merged.filter(c=>c.shifted).map(c=>`${c.names[0]} ${c.shifted>0?'+':''}${c.shifted} sa`);if(shifted.length){status.timeShifted=shifted;console.log('saat sağlaması (kanal sitesi kaydırıldı):',shifted.join(', '));}
  status.overlaid=overlayEvents(merged,events);
@@ -538,7 +635,7 @@ async function main(){
  catch(e){console.log('Önceki dosya okunamadı (geçmiş korunmadı):',e.message);}
  const text=toXmltv(merged,now);fs.mkdirSync(OUT,{recursive:true});
  fs.writeFileSync(path.join(OUT,'rehber-tr.xml.gz'),gzipSync(Buffer.from(text,'utf8'),{level:9}));
- status.channels=merged.length;status.programmes=merged.reduce((n,c)=>n+c.programmes.length,0);status.keptFromPrevious=kept;status.revivedChannels=revived;status.bySource=Object.fromEntries(['kanal','digiturk','dsmart','hurriyet','tvplus','tivibu','sporekrani','onceki'].map(s=>[s,merged.filter(c=>c.source===s).length]));
+ status.channels=merged.length;status.programmes=merged.reduce((n,c)=>n+c.programmes.length,0);status.keptFromPrevious=kept;status.revivedChannels=revived;status.bySource=Object.fromEntries(['kanal','digiturk','bein','dsmart','hurriyet','tvplus','kablo','tivibu','sporekrani','onceki'].map(s=>[s,merged.filter(c=>c.source===s).length]));
  fs.writeFileSync(path.join(OUT,'rehber-durum.json'),JSON.stringify(status)+'\n');
  console.log('boşluk doldurma:',status.gapFilled,'program başka kaynaktan eklendi');
  console.log('rehber:',merged.length,'kanal,',status.programmes,'program,',(text.length/1e6).toFixed(2),'MB →',(fs.statSync(path.join(OUT,'rehber-tr.xml.gz')).size/1024).toFixed(0),'KB · önceki derlemeden korunan:',kept);

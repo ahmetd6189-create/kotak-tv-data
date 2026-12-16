@@ -1,5 +1,5 @@
 name: Resmi yayin akisi
-# Her 3 saatte bir: yayincilarin kendi yayin akislarini (Digiturk, D-Smart, TV+, Tivibu) ve Spor Ekrani mac listesini okur,
+# Her 3 saatte bir: yayincilarin kendi yayin akislarini (Digiturk, beIN, D-Smart, TV+, Turksat Kablo, Tivibu) ve Spor Ekrani mac listesini okur,
 # rehber-tr.xml.gz dosyasini; epgshare01 ulke dosyalarindan yabanci spor kanallarini suzup spor-dunya.xml.gz dosyasini "rehber" dalina yazar.
 # "rehber" dali her calismada TEK kayitla yeniden yazilir (depo buyumesin). Kaynaklarin hicbiri okunamazsa adim hata verir,
 # eski dosya yerinde kalir ve GitHub depo sahibine e-posta gonderir.
@@ -10,7 +10,7 @@ on:
   # Derleyici degisince beklemeden yeniden derlenir (yeni kaynak / duzeltme hemen telefona ve TV'ye ulassin).
   push:
     branches: [main]
-    paths: ['build-rehber.cjs','build-spor-dunya.cjs','spor-ek.channels.xml','.github/workflows/rehber.yml']
+    paths: ['build-rehber.cjs','build-spor-dunya.cjs','lib/**','sertifika/**','spor-ek.channels.xml','.github/workflows/rehber.yml']
 permissions:
   contents: write
 concurrency:
@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # ucuncu taraf toplayici bu depoya yazma yetkisi gormesin
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

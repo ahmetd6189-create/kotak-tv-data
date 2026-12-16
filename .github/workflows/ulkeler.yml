@@ -1,0 +1,40 @@
+name: Avrupa ulke rehberleri
+# Gunde 2 kez (kaynaklar 05:30 ve 15:00 UTC civarinda yenileniyor): Avrupa ulkelerinin TUM kanallarinin yayin akisi. Her ulke icin
+# ulke-<kod>.xml.gz, hepsinin dizini ulkeler.json; "ulkeler" dalina TEK kayitla yazilir (depo buyumesin).
+# Uygulama dizini okur ve yalniz listesinde kanali olan ulkelerin dosyasini indirir.
+# Bir ulkenin verisi yarim gelirse o ulkenin ESKI dosyasi korunur (build-ulkeler.cjs "yayin kapisi"). Hicbiri yenilenemezse adim hata
+# verir, dal degismez ve GitHub depo sahibine e-posta gonderir.
+on:
+  schedule:
+    - cron: '40 6,16 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['build-ulkeler.cjs','lib/**','.github/workflows/ulkeler.yml']
+permissions:
+  contents: write
+concurrency:
+  group: ulkeler-write
+  cancel-in-progress: false
+jobs:
+  ulkeler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Onceki dosyalari al (yarim gelen ulkenin eski dosyasi korunur)
+        run: git clone -q --depth 1 -b ulkeler "https://github.com/${{ github.repository }}.git" onceki-ulkeler || { mkdir -p onceki-ulkeler; echo "onceki dosya yok (ilk calisma)"; }
+      - name: Ulke rehberlerini derle
+        run: node --max-old-space-size=6000 build-ulkeler.cjs
+      - name: Yayinla (ulkeler dali, tek kayit)
+        run: |
+          cd cikti-ulkeler
+          git init -q -b ulkeler
+          git config user.name "kotak-rehber"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ulkeler.json ulke-*.xml.gz
+          git commit -q -m "Ulke rehberleri guncellendi"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ulkeler

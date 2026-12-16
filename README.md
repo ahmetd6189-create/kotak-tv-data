@@ -36,6 +36,31 @@ yalnız onu kullanır: ekranda yazan program, kanalda oynayanın birebir kendisi
 - Sağlayıcıların farklı yazdığı kanal adları (`beIN SPORTS 2 MAX` = beIN SPORTS MAX 2 gibi) `ALIASES` tablosundadır.
 - Testler uygulama deposunda: `tests/resmi-rehber.test.cjs`, `tests/resmi-rehber-dosya.test.cjs`.
 
+### 16.12.2026 genişletmesi
+
+- **beIN'in kendi sitesi**: beIN SPORTS 1–4 ve HABER'in bütün günü. CANLI / BANT yalnız kanıt varsa yazılır: maç Spor Ekranı'nda aynı saatte
+  varsa CANLI; aynı maç o hafta daha önce yayınlandıysa, kayıt 50 dakikadan kısaysa ya da bugün / yarın Spor Ekranı'nda yoksa BANT; yoksa işaretsiz.
+- **Türksat Kablo**: ulusal, sinema, belgesel, çocuk kanalları. Sunucu eksik sertifika zinciri gönderdiği için ara sertifika
+  `sertifika/turksat-ara.pem` yalnız bu adres için kullanılır (sertifika denetimi kapatılmaz). Bayat dosya alınmaz.
+- **Tivibu'nun 11 kategorisinin tamamı** okunur (önceden yalnız spor).
+- Aynı kanalın farklı yazımları birleşir ("KRT" = "KRT TV"); aynı kaynağın iki ayrı kanalı birleşmez.
+- Sıra: kanalın kendi sitesi > Digiturk > beIN > D-Smart > Hürriyet > TV+ > Türksat Kablo > Tivibu > Spor Ekranı.
+- `REHBER_KAPALI=digiturk,dsmart` ile bir kaynak kapatılıp sonuç denenebilir.
+
+## Avrupa ülke rehberleri (`ulkeler` dalı → `ulkeler.json` + `ulke-<kod>.xml.gz`)
+
+Avrupa ülkelerinin **bütün** kanallarının yayın akışı (yalnız spor değil). Görev `.github/workflows/ulkeler.yml` günde iki kez
+`build-ulkeler.cjs`'yi çalıştırır. Uygulama `ulkeler.json`'u okur, listesinde kanalı olan ülkelerin dosyasını indirir.
+
+- Kaynaklar: epgshare01 ve iptv-epg.org; çoğu ülkede ikisi birlikte okunur, boş saatler diğerinden dolar. Azerbaycan: iptvx.one.
+  Anahtar, hesap ya da IPTV sağlayıcı verisi yoktur.
+- **Saat sağlaması** (`lib/saat.cjs`): iki kaynakta da olan kanalların program saatleri karşılaştırılır. Kaynağın bir dilimi ya da tamamı
+  kaymışsa düzeltilir; hangisinin yanlış olduğuna komşu ülkenin dosyası (HAKEM) karar verir. Çelişen kanal doldurmada kullanılmaz.
+- **Yayın kapısı**: yarım gelen ülkenin eski dosyası korunur (`korundu`, `bayat` alanları). Hiçbiri yenilenemezse görev hata verir.
+- Yeni ülke: `ULKELER` tablosuna satır (önek, grup sözcükleri, kaynak). Uygulamayı güncellemek gerekmez.
+- Veri bulunamayan ülkeler (16.12.2026): Slovenya (dosya boş), Estonya, Moldova.
+- Test: uygulama deposunda `tests/ulke-rehberleri-16-12.test.cjs`.
+
 ## Dünya spor rehberi (`rehber` dalı → `spor-dunya.xml.gz`)
 
 Sağlayıcıdaki yabancı spor kanalları (UK, IE, DE, FR, ES, GR, AL, HR, SRB, RO, BG, NL) için: `build-spor-dunya.cjs` epgshare01

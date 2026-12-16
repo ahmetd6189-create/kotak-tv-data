@@ -1,2 +1,4 @@
 # build-rehber.cjs çıktısı: "rehber" dalına yayınlanır, ana dala girmez.
 cikti/
+cikti-ulkeler/
+onceki-ulkeler/
